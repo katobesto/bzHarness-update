@@ -192,11 +192,11 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f5f5f5;padding:16px;
     if all.is_empty() {
         html.push_str("<p>Aún no hay releases publicados.</p>");
     }
-    all.drain(1..).for_each(|r| {
+    if all.len() > 1 { all.drain(1..).for_each(|r| {
         html.push_str(&format!(r#"<div class="release"><strong><a href="/update/{tag}">{name}</a></strong> · {published_at}<br>
 <a href="/update/download/{tag}">Descargar {asset}</a></div>"#,
             tag = esc(&r.tag), name = esc(&r.name), published_at = esc(&r.published_at), asset = esc(&r.asset)));
-    });
+    }); }
     html.push_str("</body>");
     Html(html).into_response()
 }
