@@ -9,7 +9,9 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /src/target/release/bzsite /app/bzsite
-ENV PORT=8080 BZH_RELEASES_DIR=/releases BZH_PUBLIC_BASE=https://bzharness.javierbenzo.com
+# BZH_SYNC_SECONDS: cada cuánto se tira de GitHub (0 = sin sync, modo solo-lectura).
+# El volumen /releases se pobla solo desde katobesto/bzHarness-release.
+ENV PORT=8080 BZH_RELEASES_DIR=/releases BZH_PUBLIC_BASE=https://bzharness.javierbenzo.com BZH_RELEASE_REPO=katobesto/bzHarness-release BZH_SYNC_SECONDS=300
 EXPOSE 8080
 VOLUME ["/releases"]
 CMD ["/app/bzsite"]

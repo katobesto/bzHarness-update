@@ -1,6 +1,6 @@
 //! bzsite: la web de bzHarness (bzharness.javierbenzo.com) + el servicio de
-//! actualizaciones. Solo lectura: lee los releases de un directorio (volumen) que
-//! mantiene el publicador, sin tocar nada más.
+//! actualizaciones. Lee los releases de un directorio (volumen) y los mantiene
+//! sincronizados con el repo público `katobesto/bzHarness-release` (ver sync.rs).
 //!
 //!   GET /                      → página de producto (descarga del último release)
 //!   GET /update/latest.json    → manifiesto del release más reciente (JSON, 60 s caché)
@@ -129,6 +129,10 @@ fn host(_st: &AppState) -> String {
     std::env::var("BZH_PUBLIC_BASE").unwrap_or_else(|_| "https://bzharness.javierbenzo.com".into()).trim_end_matches('/').to_string()
 }
 
+mod sync;
+
+mod site;
+
 async fn download(AxumState(st): AxumState<Arc<AppState>>, Path(tag): Path<String>) -> Response {
     let r = match find_tag(&st, &tag).await {
         Some(r) => r,
@@ -151,60 +155,23 @@ async fn download(AxumState(st): AxumState<Arc<AppState>>, Path(tag): Path<Strin
 
 async fn release_page(AxumState(st): AxumState<Arc<AppState>>, Path(tag): Path<String>) -> impl IntoResponse {
     match find_tag(&st, &tag).await {
-        Some(r) => Html(release_html(&r)).into_response(),
+        Some(r) => Html(site::release_page(&r)).into_response(),
         None => (StatusCode::NOT_FOUND, Html("<h1>Release no encontrado</h1>")).into_response(),
     }
 }
 
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
-fn release_html(r: &Release) -> String {
-    format!(r#"<!doctype html><meta charset="utf-8"><title>{name} · bzHarness</title>
-<style>body{{font-family:system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.5}}
-pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#f5f5f5;padding:16px;border-radius:8px}}</style>
-<h1>{name}</h1>
-<p><strong>{tag}</strong> · {published_at} · commit <code>{commit}</code></p>
-<p><a href="/update/download/{tag}"><strong>Descargar {asset}</strong></a> ({size} bytes, SHA-256 <code>{sha256}</code>)</p>
-<pre>{notes}</pre>
-<p><a href="/">← bzHarness</a></p>"#,
-        name = esc(&r.name), tag = esc(&r.tag), published_at = esc(&r.published_at),
-        commit = esc(&r.commit), asset = esc(&r.asset), size = r.size,
-        sha256 = esc(&r.sha256), notes = esc(&r.notes))
-}
-
 async fn index(AxumState(st): AxumState<Arc<AppState>>) -> impl IntoResponse {
-    let mut all = list_releases(&st).await;
-    let mut html = String::from(r#"<!doctype html><meta charset="utf-8"><title>bzHarness</title>
-<style>body{font-family:system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.5}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f5f5f5;padding:16px;border-radius:8px}
-.release{border:1px solid #ddd;border-radius:8px;padding:14px;margin:12px 0}</style>
-<h1>bzHarness</h1>
-<p>Harness local de agentes LLM: un único ejecutable (sin Node ni Electron) con UI web embebida.</p>
-<p>El auto-update consulta este dominio (<code>/update/latest.json</code>); GitHub solo guarda el código.</p>"#);
-    if let Some(r) = all.first() {
-        html.push_str(&format!(r#"<p class="release"><strong>Último release: <a href="/update/{tag}">{name}</a></strong> ({published_at})<br>
-<a href="/update/download/{tag}">Descargar {asset}</a> — SHA-256 <code>{sha256}</code></p>"#,
-            tag = esc(&r.tag), name = esc(&r.name), published_at = esc(&r.published_at),
-            asset = esc(&r.asset), sha256 = esc(&r.sha256)));
-    }
-    if all.is_empty() {
-        html.push_str("<p>Aún no hay releases publicados.</p>");
-    }
-    if all.len() > 1 { all.drain(1..).for_each(|r| {
-        html.push_str(&format!(r#"<div class="release"><strong><a href="/update/{tag}">{name}</a></strong> · {published_at}<br>
-<a href="/update/download/{tag}">Descargar {asset}</a></div>"#,
-            tag = esc(&r.tag), name = esc(&r.name), published_at = esc(&r.published_at), asset = esc(&r.asset)));
-    }); }
-    html.push_str("</body>");
-    Html(html).into_response()
+    let all = list_releases(&st).await;
+    Html(site::landing(all.first(), &all)).into_response()
 }
 
 async fn health() -> impl IntoResponse { Json(serde_json::json!({"ok": true})) }
 
 #[tokio::main]
 async fn main() {
+    if std::env::var("BZH_SYNC_SECONDS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(300) > 0 {
+        tokio::spawn(sync::run_loop());
+    }
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
     let st = Arc::new(AppState { dir: releases_dir(), latest: std::sync::Mutex::new(None) });
     let app = Router::new()
