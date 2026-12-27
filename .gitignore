@@ -1,0 +1,8 @@
+/target/
+
+# releases de prueba: los de producción viven en el volumen de Coolify;
+# en el repo solo se versiona el manifiesto de ejemplo, no el exe
+releases/*/*.exe
+releases/*/
+!releases/rust-v0.1.0-57c0d6b/
+!releases/rust-v0.1.0-57c0d6b/release.json

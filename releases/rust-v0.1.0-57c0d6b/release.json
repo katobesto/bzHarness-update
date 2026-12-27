@@ -1,0 +1,10 @@
+{
+    "size":  22022144,
+    "published_at":  "2026-12-27T19:48:38Z",
+    "name":  "bzHarness Rust v0.1.0 (Windows x64)",
+    "asset":  "bzharness-rust-0.1.0-win-x64.exe",
+    "notes":  "Primer release de la version Rust: exe portable con UI web embebida. Commit: 57c0d6b (2026-12-26).",
+    "commit":  "57c0d6b",
+    "tag":  "rust-v0.1.0-57c0d6b",
+    "sha256":  "33deae8e0134f93b2d003dfcee34e676d1d3241d0de25ab5b15c9afcf830b843"
+}
