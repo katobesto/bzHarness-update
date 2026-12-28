@@ -51,9 +51,14 @@ async fn sync_once(client: &reqwest::Client, repo: &str, dir: &Path) -> Result<(
 
 async fn sync_release(client: &reqwest::Client, rel: &Value, dir: &Path) -> Result<(), String> {
     let tag = rel["tag_name"].as_str().ok_or("sin tag_name")?;
-    // Solo tags del cliente: «rust-vX.Y.Z-<commit>». Los demás (p. ej. v0.2.x
-    // Electron, o el release de prueba) no son servibles por este host.
-    if !tag.starts_with("rust-v") { return Err(format!("tag {tag} no es de la versión Rust")); }
+    // Solo tags de la versión Rust: «vX.Y.Z-<commit>» (formato actual) y «rust-vX.Y.Z-<commit>»
+    // (los publicados antes del cambio de branding). El resto (p. ej. v0.2.x de Electron,
+    // que solo trae la versión) no son servibles por este host: sin commit en el tag el
+    // cliente no podría compararlos con su build.
+    let tagged = |t: &str| t.len() > 8 && t.rsplit('-').next().map(|s| s.len() == 7 && s.chars().all(|c| c.is_ascii_hexdigit())).unwrap_or(false);
+    if !(tagged(tag) && (tag.starts_with('v') || tag.starts_with("rust-v"))) {
+        return Err(format!("tag {tag} no es un release de la versión Rust (se esperaba v<versión>-<commit>)"));
+    }
     let asset = rel["assets"].as_array().ok_or("sin assets")?
         .iter().find(|a| a["name"].as_str().map(|n| n.to_lowercase().ends_with(".exe")).unwrap_or(false))
         .ok_or(format!("{tag} sin asset .exe"))?;
