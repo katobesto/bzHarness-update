@@ -193,16 +193,17 @@ fn date_label(date: &str) -> String {
 const DOWNLOAD_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 const SITE_CSS: &str = include_str!("site.css");
 const PAGE_HTML: &str = include_str!("landing.html");
+const BRAND_LOGO: &str = r#"<img class="brand-logo" src="/assets/icon.png?v=1" alt="" width="28" height="28">"#;
 
 fn release_html(r: &Release) -> String {
     let status = if r.prerelease { "VERSIÓN PRELIMINAR" } else { "VERSIÓN ESTABLE" };
     let hash = if r.sha256.is_empty() { "No disponible".to_string() } else { esc(&r.sha256) };
-    format!(r##"<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#0b1011"><title>{name} · bzHarness</title><style>{css}</style></head>
-<body><header class="site-header"><div class="shell nav"><a class="brand footer-brand" href="/">bz<span class="brand-harness">Harness</span></a><a class="nav-action" href="/#releases">← Todas las versiones</a></div></header>
+    format!(r##"<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#0b1011"><link rel="icon" type="image/png" href="/assets/icon.png?v=1"><title>{name} · bzHarness</title><style>{css}</style></head>
+<body><header class="site-header"><div class="shell nav"><a class="brand footer-brand" href="/" aria-label="bzHarness, inicio">{logo}bz<span class="brand-harness">Harness</span></a><a class="nav-action" href="/#releases">← Todas las versiones</a></div></header>
 <main class="shell release-layout"><p class="eyebrow"><span>RELEASE</span> / {status}</p><h1>{name}</h1><p class="release-meta">{date} · commit <code>{commit}</code></p>
 <section class="latest-release"><div class="release-top"><span class="status"><span class="signal"></span> {status}</span><span>WINDOWS X64</span></div><h3>{tag}</h3><p class="release-meta">{asset} · {size}</p><div class="release-actions"><a class="button" href="/update/download/{tag}" download>{icon} Descargar ejecutable</a></div><p class="hash">SHA-256: <code>{hash}</code></p></section>
-<h2>Notas de la versión</h2><pre>{notes}</pre></main><footer class="shell footer"><div><a class="brand footer-brand" href="/">bz<span class="brand-harness">Harness</span></a><p>La potencia de lo simple.</p></div><p>Un proyecto de Benzo</p></footer></body></html>"##,
-        css=SITE_CSS, name=esc(&r.name), tag=esc(&r.tag), date=esc(&date_label(&r.published_at)), status=status,
+<h2>Notas de la versión</h2><pre>{notes}</pre></main><footer class="shell footer"><div><a class="brand footer-brand" href="/" aria-label="bzHarness, inicio">{logo}bz<span class="brand-harness">Harness</span></a><p>La potencia de lo simple.</p></div><p>Un proyecto de Benzo</p></footer></body></html>"##,
+        css=SITE_CSS, logo=BRAND_LOGO, name=esc(&r.name), tag=esc(&r.tag), date=esc(&date_label(&r.published_at)), status=status,
         commit=esc(&r.commit), asset=esc(&r.asset), size=size_label(r.size), hash=hash, icon=DOWNLOAD_ICON, notes=esc(&r.notes))
 }
 
