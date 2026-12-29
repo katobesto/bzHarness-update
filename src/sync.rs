@@ -56,13 +56,14 @@ async fn sync_release(client: &reqwest::Client, rel: &Value, dir: &Path) -> Resu
     // que solo trae la versión) no son servibles por este host: sin commit en el tag el
     // cliente no podría compararlos con su build.
     let tagged = |t: &str| t.len() > 8 && t.rsplit('-').next().map(|s| s.len() == 7 && s.chars().all(|c| c.is_ascii_hexdigit())).unwrap_or(false);
-    if !(tagged(tag) && (tag.starts_with('v') || tag.starts_with("rust-v"))) {
+    if !crate::safe_name(tag) || !(tagged(tag) && (tag.starts_with('v') || tag.starts_with("rust-v"))) {
         return Err(format!("tag {tag} no es un release de la versión Rust (se esperaba v<versión>-<commit>)"));
     }
     let asset = rel["assets"].as_array().ok_or("sin assets")?
         .iter().find(|a| a["name"].as_str().map(|n| n.to_lowercase().ends_with(".exe")).unwrap_or(false))
         .ok_or(format!("{tag} sin asset .exe"))?;
     let asset_name = asset["name"].as_str().ok_or("asset sin nombre")?;
+    if !crate::safe_name(asset_name) { return Err("nombre de asset inválido".into()); }
     let url = asset["browser_download_url"].as_str().ok_or("asset sin URL")?;
     let size = asset["size"].as_u64().unwrap_or(0);
     let sha256 = notes_sha256(rel);

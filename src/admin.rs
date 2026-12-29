@@ -1,0 +1,614 @@
+//! Administración privada y publicación directa. El mismo servicio recibe el
+//! formulario HTML y la API autenticada, sin intermediarios ni base de datos.
+use crate::{esc, find_tag, list_releases, manifest, AppState, Release};
+use argon2::{
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
+use axum::{
+    extract::{DefaultBodyLimit, Form, Multipart, Path, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::{SecondsFormat, Utc};
+use rand::{rngs::OsRng, RngCore};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    io::Read,
+    path::Path as FsPath,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+const COOKIE: &str = "__Host-bzh_session";
+const SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
+const MAX_TEXT: usize = 64 * 1024;
+type Error = (StatusCode, &'static str);
+type Result<T> = std::result::Result<T, Error>;
+
+fn bad(msg: &'static str) -> Error {
+    (StatusCode::BAD_REQUEST, msg)
+}
+fn storage(_: impl std::fmt::Display) -> Error {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Error de almacenamiento; comprueba el volumen y el espacio disponible",
+    )
+}
+fn auth_error() -> Error {
+    (StatusCode::UNAUTHORIZED, "No autorizado")
+}
+fn random_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn equal(a: &str, b: &str) -> bool {
+    // Compara hashes de longitud fija, sin filtrar prefijos ni longitud del secreto.
+    bool::from(Sha256::digest(a.as_bytes()).ct_eq(&Sha256::digest(b.as_bytes())))
+}
+
+struct Session {
+    csrf: String,
+    expires: Instant,
+}
+
+pub struct Admin {
+    password_hash: Option<String>,
+    publish_token: Option<String>,
+    sessions: Mutex<HashMap<String, Session>>,
+    attempts: Mutex<(Instant, usize)>,
+    pub max_upload: usize,
+}
+
+impl Admin {
+    pub fn from_env() -> Self {
+        let hash = std::env::var("BZH_ADMIN_PASSWORD_HASH").ok().filter(|s| {
+            PasswordHash::new(s)
+                .map(|p| p.algorithm.as_str() == "argon2id" && p.salt.is_some() && p.hash.is_some())
+                .unwrap_or(false)
+        });
+        let token = std::env::var("BZH_PUBLISH_TOKEN")
+            .ok()
+            .filter(|s| s.len() >= 32);
+        let max_upload = std::env::var("BZH_MAX_UPLOAD_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n >= 1024 && *n <= 2 * 1024 * 1024 * 1024)
+            .unwrap_or(256 * 1024 * 1024);
+        if hash.is_none() {
+            eprintln!("Panel deshabilitado: configurar BZH_ADMIN_PASSWORD_HASH (Argon2id)");
+        }
+        if token.is_none() {
+            eprintln!("API privada deshabilitada: configurar BZH_PUBLISH_TOKEN (32+ caracteres)");
+        }
+        Self {
+            password_hash: hash,
+            publish_token: token,
+            sessions: Mutex::new(HashMap::new()),
+            attempts: Mutex::new((Instant::now(), 0)),
+            max_upload,
+        }
+    }
+    pub fn enabled(&self) -> bool {
+        self.password_hash.is_some() || self.publish_token.is_some()
+    }
+
+    fn session(&self, headers: &HeaderMap) -> Option<String> {
+        let id = cookie(headers)?;
+        let sessions = self.sessions.lock().ok()?;
+        sessions
+            .get(id)
+            .filter(|s| s.expires > Instant::now())
+            .map(|s| s.csrf.clone())
+    }
+    fn panel_auth(&self, headers: &HeaderMap) -> Result<()> {
+        let csrf = self.session(headers).ok_or_else(auth_error)?;
+        let sent = headers
+            .get("x-csrf-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !same_origin(headers) || !equal(&csrf, sent) {
+            return Err((StatusCode::FORBIDDEN, "CSRF inválido"));
+        }
+        Ok(())
+    }
+    fn api_auth(&self, headers: &HeaderMap) -> Result<()> {
+        let secret = self.publish_token.as_deref().ok_or_else(auth_error)?;
+        let given = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|s| s.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .ok_or_else(auth_error)?;
+        if !equal(secret, given) {
+            return Err(auth_error());
+        }
+        Ok(())
+    }
+}
+fn cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|s| s.trim().strip_prefix(&format!("{COOKIE}=")))
+}
+fn same_origin(headers: &HeaderMap) -> bool {
+    let host = std::env::var("BZH_PUBLIC_BASE")
+        .unwrap_or_else(|_| "https://bzharness.javierbenzo.com".into());
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        return origin.to_str().ok() == Some(host.trim_end_matches('/'));
+    }
+    headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) != Some("cross-site")
+}
+
+pub fn hash_password() {
+    let mut password = String::new();
+    std::io::stdin()
+        .read_to_string(&mut password)
+        .expect("leer contraseña por stdin");
+    let password = password.trim_end_matches(['\r', '\n']);
+    if password.len() < 12 {
+        eprintln!("Usa al menos 12 caracteres");
+        std::process::exit(1);
+    }
+    let salt = SaltString::generate(&mut OsRng);
+    println!(
+        "{}",
+        Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .expect("hash")
+            .to_string()
+    );
+}
+
+pub fn routes(max_upload: usize) -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/admin", get(panel))
+        .route(
+            "/admin/login",
+            post(login).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/admin/logout", post(logout))
+        .route(
+            "/admin/releases/{tag}/notes",
+            post(edit_notes).layer(DefaultBodyLimit::max(MAX_TEXT + 4096)),
+        )
+        .merge(
+            Router::new()
+                .route("/admin/releases", post(panel_publish))
+                .route("/api/admin/releases", post(api_publish))
+                .layer(DefaultBodyLimit::max(max_upload.saturating_add(256 * 1024))),
+        )
+}
+
+fn html(body: String) -> Response {
+    let page = format!(
+        r#"<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Administración · bzHarness</title><style>
+    *{{box-sizing:border-box}}body{{background:#07090a;color:#edf3ef;font:16px system-ui;max-width:900px;margin:32px auto;padding:0 20px}}a{{color:#7fd0c2}}input,textarea,button{{font:inherit;padding:10px;border:1px solid #293d39;border-radius:8px;background:#111b1a;color:#edf3ef}}input:not([type=checkbox]),textarea{{width:100%;margin:5px 0 15px}}button{{background:#1d6f62;cursor:pointer}}section{{padding:22px;border:1px solid #293d39;border-radius:16px;margin:18px 0}}small{{color:#9baba7;overflow-wrap:anywhere}}progress{{width:100%}}pre{{white-space:pre-wrap}}label{{display:block}} .row{{display:flex;gap:12px;flex-wrap:wrap}}.row>label{{flex:1;min-width:145px}}
+    </style><main><a href="/">← Web pública</a><h1>Administración de bzHarness</h1>{body}</main></html>"#
+    );
+    ([(header::CACHE_CONTROL, "no-store"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")], Html(page)).into_response()
+}
+
+async fn panel(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if st.admin.password_hash.is_none() {
+        return (StatusCode::NOT_FOUND, "Panel no habilitado").into_response();
+    }
+    let Some(csrf) = st.admin.session(&headers) else {
+        return html(r#"<section><h2>Iniciar sesión</h2><form action="/admin/login" method="post"><label>Contraseña<input type="password" name="password" required autofocus autocomplete="current-password"></label><button>Entrar</button></form></section>"#.into());
+    };
+    let releases = list_releases(&st).await;
+    let stable = releases
+        .iter()
+        .find(|r| !r.prerelease)
+        .map(|r| r.tag.as_str());
+    let mut list = String::new();
+    for r in &releases {
+        let status = if Some(r.tag.as_str()) == stable {
+            "Última estable"
+        } else if r.prerelease {
+            "Prerelease"
+        } else {
+            "Estable"
+        };
+        list.push_str(&format!(r#"<section><strong>{tag}</strong> · {status}<p><small>{date} · {size} bytes · SHA-256 {hash}</small></p><p><a href="/update/{tag}">Notas y descarga</a></p><details><summary>Editar título y notas</summary><form class="notes" data-tag="{tag}"><label>Título<input name="name" value="{name}" required maxlength="200"></label><label>Notas<textarea name="notes" rows="5" maxlength="65536">{notes}</textarea></label><button>Guardar notas</button></form></details></section>"#,
+            tag=esc(&r.tag), status=status, date=esc(&r.published_at), size=r.size, hash=esc(&r.sha256), name=esc(&r.name), notes=esc(&r.notes)));
+    }
+    let form = r#"<button type="button" id="logout">Cerrar sesión</button>
+    <section><h2>Publicar versión</h2><form id="publish" enctype="multipart/form-data">
+    <div class="row"><label>Versión<input name="version" placeholder="0.3.0" required maxlength="70"></label><label>Commit (7 hex)<input name="commit" pattern="[0-9a-fA-F]{7}" required maxlength="7"></label></div>
+    <label>Título<input name="name" required maxlength="200" placeholder="bzHarness 0.3.0 Windows x64"></label>
+    <label>Notas de cambios<textarea name="notes" rows="6" maxlength="65536" required></textarea></label>
+    <label>Ejecutable Windows x64<input name="asset" type="file" accept=".exe" required></label>
+    <p><label><input type="checkbox" name="prerelease" value="true"> Prerelease (no se ofrece en auto-update)</label></p>
+    <p id="preview"></p><progress id="progress" max="100" value="0" hidden></progress><button id="submit">Publicar versión</button></form><pre id="result" role="status"></pre></section>"#;
+    let script = format!(
+        r#"<script>
+    const csrf = "{csrf}";
+    const form=document.querySelector('#publish'), result=document.querySelector('#result'), progress=document.querySelector('#progress');
+    const preview=()=>{{let f=form.elements.asset.files[0];document.querySelector('#preview').textContent='Tag: v'+form.elements.version.value+'-'+form.elements.commit.value+(f?' · '+f.name+' · '+(f.size/1048576).toFixed(2)+' MiB':'');}};
+    form.addEventListener('input',preview);
+    form.addEventListener('submit',e=>{{e.preventDefault();preview();if(!confirm('¿Publicar esta versión?'))return;
+      const button=document.querySelector('#submit');button.disabled=true;progress.hidden=false;progress.value=0;result.textContent='Subiendo…';
+      const x=new XMLHttpRequest();x.open('POST','/admin/releases');x.setRequestHeader('X-CSRF-Token',csrf);
+      x.upload.onprogress=e=>{{if(e.lengthComputable)progress.value=e.loaded/e.total*100;}};
+      x.onload=()=>{{button.disabled=false;result.textContent=x.responseText;if(x.status>=200&&x.status<300)location.reload();}};
+      x.onerror=()=>{{button.disabled=false;result.textContent='Error de red; comprueba si la versión se publicó antes de reintentar.';}};
+      x.send(new FormData(form));}});
+    document.querySelector('#logout').onclick=async()=>{{await fetch('/admin/logout',{{method:'POST',headers:{{'X-CSRF-Token':csrf}}}});location.reload();}};
+    document.querySelectorAll('form.notes').forEach(f=>f.onsubmit=async e=>{{e.preventDefault();let r=await fetch('/admin/releases/'+encodeURIComponent(f.dataset.tag)+'/notes',{{method:'POST',headers:{{'X-CSRF-Token':csrf}},body:new URLSearchParams(new FormData(f))}});if(r.ok)location.reload();else alert(await r.text());}});
+    </script>"#
+    );
+    html(format!("{form}<h2>Versiones publicadas</h2>{list}{script}"))
+}
+
+#[derive(Deserialize)]
+struct Login {
+    password: String,
+}
+async fn login(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<Login>,
+) -> Response {
+    if !same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "Origen no permitido").into_response();
+    }
+    let Some(hash) = st.admin.password_hash.clone() else {
+        return auth_error().into_response();
+    };
+    {
+        let mut a = st.admin.attempts.lock().unwrap();
+        if a.0.elapsed() >= Duration::from_secs(60) {
+            *a = (Instant::now(), 0);
+        }
+        if a.1 >= 8 {
+            return (StatusCode::TOO_MANY_REQUESTS, "Espera un minuto").into_response();
+        }
+        a.1 += 1;
+    }
+    let valid = tokio::task::spawn_blocking(move || {
+        PasswordHash::new(&hash)
+            .ok()
+            .map(|ph| {
+                Argon2::default()
+                    .verify_password(form.password.as_bytes(), &ph)
+                    .is_ok()
+            })
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
+    if !valid {
+        return (StatusCode::UNAUTHORIZED, "Contraseña incorrecta").into_response();
+    }
+    let id = random_token();
+    let mut sessions = st.admin.sessions.lock().unwrap();
+    sessions.retain(|_, v| v.expires > Instant::now());
+    if let Some(old) = cookie(&headers) {
+        sessions.remove(old);
+    }
+    if sessions.len() >= 32 {
+        sessions.clear();
+    }
+    sessions.insert(
+        id.clone(),
+        Session {
+            csrf: random_token(),
+            expires: Instant::now() + SESSION_TTL,
+        },
+    );
+    (
+        [
+            (
+                header::SET_COOKIE,
+                format!("{COOKIE}={id}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=28800"),
+            ),
+            (header::CACHE_CONTROL, "no-store".into()),
+        ],
+        Redirect::to("/admin"),
+    )
+        .into_response()
+}
+async fn logout(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Result<Response> {
+    st.admin.panel_auth(&headers)?;
+    if let Some(id) = cookie(&headers) {
+        st.admin.sessions.lock().unwrap().remove(id);
+    }
+    Ok((
+        [(
+            header::SET_COOKIE,
+            format!("{COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0"),
+        )],
+        StatusCode::NO_CONTENT,
+    )
+        .into_response())
+}
+
+fn multipart_error(e: axum::extract::multipart::MultipartError) -> Error {
+    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        (StatusCode::PAYLOAD_TOO_LARGE, "Subida demasiado grande")
+    } else {
+        bad("Multipart inválido o incompleto")
+    }
+}
+
+async fn api_publish(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Multipart,
+) -> Result<Response> {
+    st.admin.api_auth(&headers)?;
+    publish(st, body, "api").await
+}
+async fn panel_publish(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Multipart,
+) -> Result<Response> {
+    st.admin.panel_auth(&headers)?;
+    publish(st, body, "panel").await
+}
+async fn publish(st: Arc<AppState>, body: Multipart, via: &'static str) -> Result<Response> {
+    tokio::time::timeout(Duration::from_secs(600), receive(st, body, via))
+        .await
+        .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "Tiempo de subida agotado"))?
+}
+
+fn checked_tag(version: &str, commit: &str) -> Result<String> {
+    let v = semver::Version::parse(version).map_err(|_| bad("Versión SemVer inválida"))?;
+    if version.len() > 70
+        || v.to_string() != version
+        || commit.len() != 7
+        || !commit.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(bad("Versión o commit inválido"));
+    }
+    let tag = format!("v{version}-{}", commit.to_ascii_lowercase());
+    if !crate::safe_name(&tag) {
+        return Err(bad(
+            "Versión no admitida; usa formato X.Y.Z o sufijo prerelease",
+        ));
+    }
+    Ok(tag)
+}
+
+async fn check_pe(file: &FsPath) -> Result<()> {
+    // Comprueba firma DOS, desplazamiento PE, firma PE, máquina AMD64,
+    // bandera ejecutable (no DLL) y cabecera opcional PE32+.
+    let mut f = tokio::fs::File::open(file).await.map_err(storage)?;
+    let len = f.metadata().await.map_err(storage)?.len();
+    let mut dos = [0u8; 64];
+    f.read_exact(&mut dos)
+        .await
+        .map_err(|_| bad("El archivo no es un ejecutable PE"))?;
+    let off = u32::from_le_bytes(dos[60..64].try_into().unwrap()) as u64;
+    if &dos[..2] != b"MZ" || off < 64 || off.checked_add(26).filter(|n| *n <= len).is_none() {
+        return Err(bad("Cabecera PE inválida"));
+    }
+    f.seek(std::io::SeekFrom::Start(off))
+        .await
+        .map_err(storage)?;
+    let mut pe = [0u8; 26];
+    f.read_exact(&mut pe)
+        .await
+        .map_err(|_| bad("Cabecera PE incompleta"))?;
+    let characteristics = u16::from_le_bytes([pe[22], pe[23]]);
+    if &pe[..4] != b"PE\0\0"
+        || pe[4..6] != [0x64, 0x86]
+        || pe[24..26] != [0x0b, 0x02]
+        || characteristics & 0x0002 == 0
+        || characteristics & 0x2000 != 0
+    {
+        return Err(bad("Se requiere un ejecutable Windows x64 (PE32+)"));
+    }
+    Ok(())
+}
+
+async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> Result<Response> {
+    tokio::fs::create_dir_all(&st.dir).await.map_err(storage)?;
+    // TempDir limpia tras desconexión/error; el prefijo oculto no se lista.
+    let temp = tempfile::Builder::new()
+        .prefix(".upload-")
+        .tempdir_in(&st.dir)
+        .map_err(storage)?;
+    let payload = temp.path().join("payload");
+    let mut fields = HashMap::<String, String>::new();
+    let mut upload = None;
+    while let Some(mut f) = body.next_field().await.map_err(multipart_error)? {
+        let key = f.name().ok_or_else(|| bad("Campo sin nombre"))?.to_owned();
+        if key == "asset" {
+            if upload.is_some() {
+                return Err(bad("Un solo ejecutable por publicación"));
+            }
+            let name = f
+                .file_name()
+                .ok_or_else(|| bad("Falta nombre de archivo"))?
+                .to_owned();
+            if !crate::safe_name(&name) || !name.to_ascii_lowercase().ends_with(".exe") {
+                return Err(bad("Nombre de ejecutable inválido"));
+            }
+            let mut out = tokio::fs::File::create(&payload).await.map_err(storage)?;
+            let mut sha = Sha256::new();
+            let mut size = 0usize;
+            while let Some(chunk) = f.chunk().await.map_err(multipart_error)? {
+                size = size
+                    .checked_add(chunk.len())
+                    .ok_or((StatusCode::PAYLOAD_TOO_LARGE, "Subida demasiado grande"))?;
+                if size > st.admin.max_upload {
+                    return Err((StatusCode::PAYLOAD_TOO_LARGE, "Subida demasiado grande"));
+                }
+                sha.update(&chunk);
+                out.write_all(&chunk).await.map_err(storage)?;
+            }
+            out.sync_all().await.map_err(storage)?;
+            drop(out);
+            check_pe(&payload).await?;
+            upload = Some((name, size as u64, format!("{:x}", sha.finalize())));
+        } else {
+            if !matches!(
+                key.as_str(),
+                "version" | "commit" | "name" | "notes" | "prerelease" | "sha256"
+            ) || fields.contains_key(&key)
+            {
+                return Err(bad("Campo desconocido o duplicado"));
+            }
+            let mut content = Vec::new();
+            while let Some(chunk) = f.chunk().await.map_err(multipart_error)? {
+                if content.len() + chunk.len() > MAX_TEXT {
+                    return Err(bad("Campo demasiado largo"));
+                }
+                content.extend_from_slice(&chunk);
+            }
+            fields.insert(
+                key,
+                String::from_utf8(content).map_err(|_| bad("Texto no UTF-8"))?,
+            );
+        }
+    }
+    let (asset, size, sha256) = upload.ok_or_else(|| bad("Falta ejecutable"))?;
+    let version = fields
+        .remove("version")
+        .ok_or_else(|| bad("Falta versión"))?;
+    let commit = fields
+        .remove("commit")
+        .ok_or_else(|| bad("Falta commit"))?
+        .to_ascii_lowercase();
+    let tag = checked_tag(&version, &commit)?;
+    let name = fields
+        .remove("name")
+        .filter(|s| !s.trim().is_empty() && s.len() <= 200)
+        .ok_or_else(|| bad("Título inválido"))?;
+    let notes = fields
+        .remove("notes")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| bad("Faltan notas"))?;
+    let prerelease = match fields.remove("prerelease").as_deref().unwrap_or("false") {
+        "true" | "1" | "on" => true,
+        "false" | "0" => false,
+        _ => return Err(bad("prerelease inválido")),
+    };
+    if !semver::Version::parse(&version).unwrap().pre.is_empty() && !prerelease {
+        return Err(bad(
+            "Una versión SemVer preliminar debe marcarse prerelease",
+        ));
+    }
+    if let Some(expected) = fields.remove("sha256") {
+        if expected.len() != 64 || !equal(&expected.to_ascii_lowercase(), &sha256) {
+            return Err(bad("SHA-256 no coincide"));
+        }
+    }
+    let mut release = Release {
+        tag: tag.clone(),
+        name,
+        notes,
+        commit,
+        asset,
+        size,
+        sha256,
+        prerelease,
+        published_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+    };
+    let _lock = st.publish_lock.lock().await;
+    let dest = st.dir.join(&tag);
+    if dest.exists() {
+        if let Some(existing) = find_tag(&st, &tag).await {
+            if existing.sha256 == release.sha256
+                && existing.size == release.size
+                && existing.prerelease == prerelease
+            {
+                return Ok((StatusCode::OK, Json(manifest(&st, &existing))).into_response());
+            }
+        }
+        return Err((
+            StatusCode::CONFLICT,
+            "Tag ya existente; publica otra compilación",
+        ));
+    }
+    if !prerelease {
+        let version = semver::Version::parse(&version).map_err(|_| bad("Versión inválida"))?;
+        let higher = list_releases(&st)
+            .await
+            .into_iter()
+            .filter(|r| !r.prerelease)
+            .filter_map(|r| {
+                let t = r.tag.strip_prefix("rust-").unwrap_or(&r.tag);
+                let (v, _) = t.strip_prefix('v')?.rsplit_once('-')?;
+                semver::Version::parse(v).ok()
+            })
+            .any(|existing| existing > version);
+        if higher {
+            return Err((
+                StatusCode::CONFLICT,
+                "No se puede publicar una versión estable inferior a las existentes",
+            ));
+        }
+    }
+    // La fecha representa la publicación, no el inicio de la subida.
+    release.published_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    tokio::fs::rename(&payload, temp.path().join(&release.asset))
+        .await
+        .map_err(storage)?;
+    let bytes = serde_json::to_vec_pretty(&release).map_err(storage)?;
+    let mut file = tokio::fs::File::create(temp.path().join("release.json"))
+        .await
+        .map_err(storage)?;
+    file.write_all(&bytes).await.map_err(storage)?;
+    file.sync_all().await.map_err(storage)?;
+    drop(file);
+    // El rename dentro del mismo volumen publica directorio, asset y manifiesto juntos.
+    tokio::fs::rename(temp.path(), &dest)
+        .await
+        .map_err(storage)?;
+    println!(
+        "release publicado via={via} tag={} size={} sha256={}",
+        release.tag, release.size, release.sha256
+    );
+    Ok((StatusCode::CREATED, Json(manifest(&st, &release))).into_response())
+}
+
+#[derive(Deserialize)]
+struct Notes {
+    name: String,
+    notes: String,
+}
+async fn edit_notes(
+    State(st): State<Arc<AppState>>,
+    Path(tag): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<Notes>,
+) -> Result<Response> {
+    st.admin.panel_auth(&headers)?;
+    if form.name.trim().is_empty() || form.name.len() > 200 || form.notes.len() > MAX_TEXT {
+        return Err(bad("Título o notas inválidos"));
+    }
+    let _lock = st.publish_lock.lock().await;
+    let mut r = find_tag(&st, &tag)
+        .await
+        .ok_or((StatusCode::NOT_FOUND, "Release no encontrado"))?;
+    r.name = form.name;
+    r.notes = form.notes;
+    let dir = st.dir.join(tag);
+    let temp = tempfile::NamedTempFile::new_in(&dir).map_err(storage)?;
+    let mut file = tokio::fs::File::create(temp.path())
+        .await
+        .map_err(storage)?;
+    file.write_all(&serde_json::to_vec_pretty(&r).map_err(storage)?)
+        .await
+        .map_err(storage)?;
+    file.sync_all().await.map_err(storage)?;
+    drop(file);
+    tokio::fs::rename(temp.path(), dir.join("release.json"))
+        .await
+        .map_err(storage)?;
+    Ok(Json(manifest(&st, &r)).into_response())
+}

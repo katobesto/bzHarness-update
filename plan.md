@@ -1,5 +1,11 @@
 # Plan: publicación directa de versiones de bzHarness
 
+## Estado de implementación — 29/12/2026
+
+**Implementado y comprobado localmente:** panel y login, publicación multipart por API y panel, hash SHA-256, validación PE x64, almacenamiento atómico, descargas en streaming, edición de notas, bloqueo de versiones estables inferiores y compatibilidad del manifiesto existente. Las pruebas HTTP cubren publicaciones válidas e inválidas, prereleases, autenticación/CSRF, reintentos, descargas anteriores y persistencia tras reinicio. El publicador actualizado se ha probado con PowerShell 7 contra un servidor local y un EXE real ya distribuido, sin ejecutarlo ni publicar en producción.
+
+**Despliegue pendiente de comprobar:** copia del volumen, configuración de las credenciales privadas de Coolify y prueba de una actualización real en Windows. El mirror legacy permanece disponible mientras no se habiliten las credenciales de publicación directa; se desactiva automáticamente al activarlas. No se retira todavía GitHub Releases ni el fallback de los clientes anteriores. Ver README para los pasos de activación. No se ha ejecutado una instalación real del cliente ni se han publicado binarios en producción durante estas pruebas.
+
 ## 1. Objetivo
 
 Simplificar `bzHarness-update` (bzsite). Convertirlo en la fuente principal y autónoma de distribución de bzHarness, sin depender de un repositorio intermedio de releases ni de consultas periódicas a GitHub.

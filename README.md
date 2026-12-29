@@ -1,44 +1,71 @@
-# bzsite — web y servicio de actualizaciones de bzHarness
+# bzsite — web y distribución de bzHarness
 
-Servicio Rust (axum) que sirve la página del producto y el auto-update:
+Servidor Rust (Axum). La web pública y el auto-update utilizan el mismo volumen de releases. Desde el panel privado o la API se publica directamente un ejecutable con versión, commit, notas y hash.
 
-| Ruta | Qué hace |
+| Ruta | Función |
 |---|---|
-| `GET /` | Página con el último release y lista de releases. |
-| `GET /update/latest.json` | Manifiesto del release más reciente (caché 60 s). |
-| `GET /update/<tag>` | Página del release. |
-| `GET /update/download/<tag>` | El `.exe` del release. |
-| `GET /health` | `{"ok":true}`. |
+| `GET /` | Página del producto, descarga estable y listado de releases. |
+| `GET /update/latest.json` | Manifiesto de la última release estable; no se anuncia una prerelease. |
+| `GET /update/<tag>` | Página con notas, hash y descarga. |
+| `GET /update/download/<tag>` | Descarga en streaming desde disco. |
+| `GET /health` | Salud del proceso. |
+| `GET /admin` | Login y panel privado de publicaciones. |
+| `POST /api/admin/releases` | Publicación automatizada con token Bearer. |
 
-## Cómo funciona el auto-update
+Las rutas de lectura y el formato JSON no cambian. Las versiones anteriores siguen disponibles. El cliente compara el commit del tag con el propio, descarga el EXE, verifica SHA-256 y usa su helper habitual de actualización. Las instalaciones anteriores conservan el fallback a GitHub si falla el dominio.
 
-1. La app de escritorio consulta `https://bzharness.javierbenzo.com/update/latest.json`
-   (`BZH_UPDATE_URL` para cambiarlo).
-2. Si el tag (`rust-vX.Y.Z-<commit>`) trae un commit distinto al de su propio build, aparece la
-   píldora de «Actualización» abajo a la derecha.
-3. Al pulsar, descarga el exe desde `/update/download/<tag>`, verifica el SHA-256 del manifiesto
-   y lo instala con un helper que renombra el viejo a `.old`, coloca el nuevo y relanza.
+## Activación en Coolify
 
-Si el dominio no responde, la app cae a GitHub (`katobesto/bzHarness-release`). GitHub solo es
-respaldo; la fuente principal es este dominio.
+1. Mantén el volumen existente montado en `/releases` (`BZH_RELEASES_DIR`). Haz una copia de seguridad antes de migrar; no borres los releases anteriores.
+2. Despliega este Dockerfile (raíz del repositorio), puerto 8080. Mientras no hayas configurado credenciales de publicación directa, se conserva el mirror legacy con intervalo `BZH_SYNC_SECONDS` (por defecto 300, 0 para apagarlo). Así no se interrumpe el flujo anterior durante la transición.
+3. Genera un hash Argon2id y un token independientes. Por ejemplo, en una shell de confianza donde esté el ejecutable del servidor:
 
-## Formato de un release en disco
+   ```bash
+   read -rs -p 'Contraseña admin (12+ caracteres): ' password; echo
+   printf '%s' "$password" | /app/bzsite --hash-password
+   unset password
+   openssl rand -hex 32
+   ```
 
-```
-releases/
-  rust-v0.1.0-57c0d6b/
-    release.json                  # tag, name, published_at, commit, asset, size, sha256, notes
+   Guarda cada salida en los secretos correspondientes de Coolify:
+   - `BZH_ADMIN_PASSWORD_HASH`: cadena Argon2id literal, con todos sus signos `$`. No la contraseña en claro; evita interpolación de variables.
+   - `BZH_PUBLISH_TOKEN`: token aleatorio (mínimo 32 caracteres). Solo lo necesita el script local.
+   - `BZH_PUBLIC_BASE=https://bzharness.javierbenzo.com`: origen HTTPS público, sin barra final.
+   - `BZH_MAX_UPLOAD_BYTES`: opcional, 268435456 por defecto (256 MiB); ajustar también los límites de subida del proxy de Coolify/Cloudflare si procede.
+   - `BZH_SYNC_SECONDS=0`: recomendado al activar el modo directo.
+
+   Configurar **cualquiera** de las dos credenciales válidas desactiva el mirror automáticamente. El panel y la API se habilitan de forma independiente; si falta una credencial se deshabilita su acceso. Las sesiones son tokens aleatorios opacos en memoria, caducan a las 8 horas y se invalidan al reiniciar. No hace falta un secreto adicional de sesión. El panel requiere HTTPS (cookie Secure). No se registran secretos.
+
+4. Redepliega y comprueba la web pública, el manifiesto y una descarga anterior. Entra por `/admin`. Publica primero una prerelease, comprueba que la estable no cambió, y después publica una nueva versión estable. Confirma la actualización en un cliente Windows de prueba. No hace falta redesplegar por cada EXE.
+5. Conserva el repositorio de releases antiguo como respaldo histórico durante la migración. No hay que publicar en él para el flujo directo. No elimines sus assets sin revisar los clientes existentes. Cuando se confirme el flujo nuevo, se podrá retirar el código legacy y el fallback del cliente.
+
+## Publicación
+
+El formulario de `/admin` admite versión, commit, título, notas, EXE y prerelease. Permite consultar versiones anteriores y editar título/notas sin modificar el binario ni el hash. No puede borrar versiones ni sobreescribirlas. El servidor calcula SHA-256 y tamaño, verifica cabecera PE Windows x64, guarda de forma temporal y publica de forma atómica en el mismo volumen. Nunca ejecuta los archivos.
+
+La API recibe multipart/form-data con campos `version` (X.Y.Z), `commit` (7 hex), `name`, `notes`, `asset` (EXE Windows x64), `prerelease` (opcional, false por defecto) y `sha256` (opcional, se comprueba si se aporta). El token va en Authorization: Bearer. El éxito devuelve el manifiesto público (201, o 200 para reintento con mismo tag/hash/estado). Tags conflictivos dan 409. No se repiten ni se sustituyen releases. Se rechazan versiones estables inferiores a las ya publicadas; se permiten builds distintos de la misma versión. Usa un commit nuevo para que los clientes existentes detecten la actualización. Las notas no son código HTML ejecutable.
+
+Preferible utilizar el script `scripts/publish-release.ps1` del repositorio principal en modo directo, con `BZH_PUBLISH_TOKEN` en la sesión local. Mantener el modo GitHub del script solo durante la transición. No incrustar el token en el código.
+
+## Almacenamiento y recuperación
+
+```text
+/releases/
+  rust-v0.1.0-57c0d6b/     # los tags históricos siguen admitidos
+    release.json
     bzharness-rust-0.1.0-win-x64.exe
+  v0.3.0-abcdef1/
+    release.json           # tag, name, published_at, commit, asset, size, sha256, notes, prerelease
+    bzharness-rust-0.3.0-win-x64.exe
 ```
 
-UTF-8 **sin BOM** en `release.json`. El servicio solo anuncia releases cuyo asset existe junto
-al manifiesto.
+El manifiesto es UTF-8 sin BOM; no se listan releases incompletos/temporales ni se anuncia un asset ausente. Mantén copias del volumen y restaura la imagen anterior si es necesario. Evita anunciar como nueva una release antigua: los clientes existentes todavía comparan commits, no un número de build creciente.
 
-## Ejecutar en Coolify
+## Desarrollo y pruebas
 
-- Build: Docker (ver `web/Dockerfile`), puerto 8080.
-- Volumen: monta la carpeta de releases en `BZH_RELEASES_DIR` (default `./releases`).
-- El publicador (`scripts/publish-release.ps1 -ReleaseDir <ruta-del-volumen>`) escribe el
-  manifiesto y copia el exe; el servicio lo recoge en ≤ 60 s (caché).
+```bash
+cargo build --locked
+python3 tests/http_smoke.py target/debug/bzsite
+```
 
-Local: `BZH_RELEASES_DIR=web/releases cargo run --manifest-path web/Cargo.toml`.
+Las pruebas arrancan el servidor con volúmenes desechables, credenciales temporales y un fixture PE sintético que nunca se ejecuta. No contactan GitHub ni escriben en el volumen real. La verificación de una instalación Windows real y el despliegue en Coolify son comprobaciones separadas.

@@ -3,7 +3,7 @@
 //! sincronizados con el repo público `katobesto/bzHarness-release` (ver sync.rs).
 //!
 //!   GET /                      → página de producto (descarga del último release)
-//!   GET /update/latest.json    → manifiesto del release más reciente (JSON, 60 s caché)
+//!   GET /update/latest.json    → manifiesto del release más reciente (JSON, sin caché tras publicar)
 //!   GET /update/<tag>          → página de un release concreto
 //!   GET /update/download/<tag> → el .exe del release (streaming desde disco)
 //!   GET /health                → {"ok":true}
@@ -24,7 +24,7 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use std::{path::{Path as FsPath, PathBuf}, sync::Arc, time::{Duration, Instant}};
+use std::{path::{Path as FsPath, PathBuf}, sync::Arc};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Release {
@@ -40,12 +40,10 @@ struct Release {
     prerelease: bool,
 }
 
-#[derive(Debug)]
 struct AppState {
     dir: PathBuf,
-    /// Caché del último release leído del disco (60 s): la app lo consulta a
-    /// menudo y no queremos reescanear el volumen en cada petición.
-    latest: std::sync::Mutex<Option<(Instant, Release)>>,
+    admin: admin::Admin,
+    publish_lock: tokio::sync::Mutex<()>,
 }
 
 fn releases_dir() -> PathBuf {
@@ -57,12 +55,20 @@ fn web_dir() -> PathBuf {
     std::env::var("BZH_WEB_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("web"))
 }
 
+fn safe_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 180 && !s.starts_with('.') && !s.contains("..")
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 async fn read_release(path: &FsPath) -> Option<Release> {
     let data = tokio::fs::read_to_string(path).await.ok()?;
     let r: Release = serde_json::from_str(&data).ok()?;
     // Solo sirve si el asset existe en disco: un manifiesto huérfano no debe
     // anunciar una descarga rota.
-    if !path.with_file_name(&r.asset).is_file() { return None; }
+    if !safe_name(&r.tag) || !safe_name(&r.asset) || !r.asset.to_ascii_lowercase().ends_with(".exe")
+        || path.parent()?.file_name()?.to_str()? != r.tag { return None; }
+    let metadata = tokio::fs::symlink_metadata(path.with_file_name(&r.asset)).await.ok()?;
+    if !metadata.is_file() || metadata.len() != r.size { return None; }
     Some(r)
 }
 
@@ -71,28 +77,29 @@ async fn list_releases(st: &AppState) -> Vec<Release> {
     let mut entries = match tokio::fs::read_dir(&st.dir).await { Ok(e) => e, Err(_) => return out };
     while let Ok(Some(entry)) = entries.next_entry().await {
         if let Ok(ft) = entry.file_type().await {
-            if ft.is_dir() {
+            if ft.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
                 if let Some(r) = read_release(&entry.path().join("release.json")).await { out.push(r); }
             }
         }
     }
     // Más reciente primero (por fecha ISO, luego por nombre).
-    out.sort_by(|a, b| b.published_at.cmp(&a.published_at).then(b.tag.cmp(&a.tag)));
+    out.sort_by(|a, b| {
+        let a_date = chrono::DateTime::parse_from_rfc3339(&a.published_at).ok();
+        let b_date = chrono::DateTime::parse_from_rfc3339(&b.published_at).ok();
+        b_date.cmp(&a_date).then(b.published_at.cmp(&a.published_at)).then(b.tag.cmp(&a.tag))
+    });
     out
 }
 
 async fn latest(st: &AppState) -> Option<Release> {
-    if let Ok(g) = st.latest.lock() {
-        if let Some((t, r)) = g.as_ref() { if t.elapsed() < Duration::from_secs(60) { return Some(r.clone()); } }
-    }
-    let r = list_releases(st).await.into_iter().find(|r| !r.prerelease)?;
-    if let Ok(mut g) = st.latest.lock() { *g = Some((Instant::now(), r.clone())); }
-    Some(r)
+    // Un volumen pequeño y publicación atómica: sin caché obsoleta al publicar.
+    list_releases(st).await.into_iter().find(|r| !r.prerelease)
 }
 
 async fn find_tag(st: &AppState, tag: &str) -> Option<Release> {
+    if !safe_name(tag) { return None; }
     let p = st.dir.join(tag);
-    if !p.is_dir() { return None; }
+    if !tokio::fs::symlink_metadata(&p).await.ok()?.is_dir() { return None; }
     let r = read_release(&p.join("release.json")).await?;
     // El asset solo puede ser un fichero junto al manifiesto: sin subrutas ni «..».
     let asset = r.asset.split('/').last().unwrap_or(&r.asset).to_string();
@@ -105,7 +112,7 @@ struct ForceQuery { #[allow(dead_code)] force: Option<String> }
 
 async fn latest_json(AxumState(st): AxumState<Arc<AppState>>, _q: Query<ForceQuery>) -> impl IntoResponse {
     match latest(&st).await {
-        Some(r) => Json(manifest(&st, &r)).into_response(),
+        Some(r) => ([(header::CACHE_CONTROL, "no-store")], Json(manifest(&st, &r))).into_response(),
         None => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "no hay releases publicados"}))).into_response(),
     }
 }
@@ -140,11 +147,11 @@ async fn download(AxumState(st): AxumState<Arc<AppState>>, Path(tag): Path<Strin
         None => return (StatusCode::NOT_FOUND, "release no encontrado").into_response(),
     };
     let path = st.dir.join(&tag).join(&r.asset);
-    let bytes = match tokio::fs::read(&path).await {
+    let file = match tokio::fs::File::open(&path).await {
         Ok(b) => b,
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "asset no disponible").into_response(),
     };
-    let body = Body::from(bytes);
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
     Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_LENGTH, r.size.to_string())
@@ -155,6 +162,7 @@ async fn download(AxumState(st): AxumState<Arc<AppState>>, Path(tag): Path<Strin
 }
 
 mod sync;
+mod admin;
 
 async fn release_page(AxumState(st): AxumState<Arc<AppState>>, Path(tag): Path<String>) -> impl IntoResponse {
     match find_tag(&st, &tag).await {
@@ -164,7 +172,7 @@ async fn release_page(AxumState(st): AxumState<Arc<AppState>>, Path(tag): Path<S
 }
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\'', "&#39;").replace('"', "&quot;")
 }
 
 fn release_html(r: &Release) -> String {
@@ -359,21 +367,21 @@ footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 
 async fn index(AxumState(st): AxumState<Arc<AppState>>) -> impl IntoResponse {
     let all = list_releases(&st).await;
-    let latest = all.first();
-    let host = host(&st);
+    let latest = all.iter().find(|r| !r.prerelease);
     let html = String::from(PAGE_HTML);
     let mut list = String::new();
     if all.is_empty() {
         list.push_str("<p style='color:var(--ink-faint)'>Aún no hay releases publicados.</p>");
     }
-    for r in &all {
-        list.push_str(&format!(r#"<div class="rel"><div><span class="tag">{tag}</span> <span class="date">{published_at}</span></div><a class="dl" href="/update/download/{tag}">Descargar {asset}</a></div>"#, tag = esc(&r.tag), published_at = esc(&r.published_at), asset = esc(&r.asset)));
+    if let Some(r) = latest {
+        list.push_str(&format!(r#"<p><a class="btn primary" href="/update/download/{tag}">Descargar última versión estable: {tag}</a> <a href="/update/{tag}">Notas</a></p>"#, tag = esc(&r.tag)));
     }
-    let _ = latest;
-    let _ = host;
+    for r in &all {
+        list.push_str(&format!(r#"<div class="rel"><div><span class="tag">{tag}</span> <span class="date">{published_at} {status}</span> <a href="/update/{tag}">Notas</a></div><a class="dl" href="/update/download/{tag}">Descargar {asset}</a></div>"#, tag = esc(&r.tag), published_at = esc(&r.published_at), asset = esc(&r.asset), status = if r.prerelease { "· Pre-release" } else { "" }));
+    }
     // Sustituye el marcador del listado por el HTML renderizado en el servidor.
     let html = html.replace("<!--RELEASES-->", &list);
-    Html(html).into_response()
+    ([(header::CACHE_CONTROL, "no-store")], Html(html)).into_response()
 }
 
 async fn health() -> impl IntoResponse { Json(serde_json::json!({"ok": true})) }
@@ -396,22 +404,37 @@ async fn asset_file(Path(name): Path<String>) -> impl IntoResponse {
     }
 }
 
-#[tokio::main]
-async fn main() {
-    if std::env::var("BZH_SYNC_SECONDS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(300) > 0 {
-        tokio::spawn(sync::run_loop());
-    }
-    let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
-    let st = Arc::new(AppState { dir: releases_dir(), latest: std::sync::Mutex::new(None) });
-    let app = Router::new()
+fn app(st: Arc<AppState>) -> Router {
+    Router::new()
         .route("/", get(index))
         .route("/assets/{file}", get(asset_file))
         .route("/update/latest.json", get(latest_json))
         .route("/update/{tag}", get(release_page))
         .route("/update/download/{tag}", get(download))
         .route("/health", get(health))
-        .with_state(st);
+        .merge(admin::routes(st.admin.max_upload))
+        .with_state(st)
+}
+
+#[tokio::main]
+async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--hash-password") {
+        admin::hash_password();
+        return;
+    }
+    let admin = admin::Admin::from_env();
+    // Activar publicación directa excluye la escritura del mirror legacy.
+    let sync_seconds = std::env::var("BZH_SYNC_SECONDS").ok()
+        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(300);
+    if !admin.enabled() && sync_seconds > 0 {
+        println!("Modo legacy: sincronización con GitHub cada {sync_seconds}s");
+        tokio::spawn(sync::run_loop());
+    } else {
+        println!("Sin sincronización periódica con GitHub");
+    }
+    let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
+    let st = Arc::new(AppState { dir: releases_dir(), admin, publish_lock: tokio::sync::Mutex::new(()) });
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.expect("puerto ocupado");
-    println!("bzsite escuchando en http://0.0.0.0:{port} (releases en {})", std::env::var("BZH_RELEASES_DIR").unwrap_or_else(|_| "releases".into()));
-    axum::serve(listener, app).await.expect("servidor detenido");
+    println!("bzsite escuchando en http://0.0.0.0:{port}");
+    axum::serve(listener, app(st)).await.expect("servidor detenido");
 }
