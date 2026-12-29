@@ -31,28 +31,31 @@ p { color: var(--soft) }
 .nav nav { display: flex; align-items: center; gap: 30px; color: var(--soft); font-size: 14px; font-weight: 500 }
 .nav-action { display: inline-flex; align-items: center; gap: 12px; padding: 9px 15px; border-radius: 7px; border: 1px solid #3b4b47; font-size: 13px; font-weight: 650 }
 .nav-action svg { color: var(--mint); width: 15px; height: 15px }
-.hero { position: relative; display: grid; grid-template-columns: minmax(0, .94fr) minmax(0, 1.06fr); align-items: center; min-height: 595px; padding: 68px 0 58px; gap: 24px }
-.hero-copy { z-index: 2; position: relative; padding-bottom: 12px }
+.hero { position: relative; padding: 59px 0 25px; }
+.hero-copy { position: relative; z-index: 2; display: grid; grid-template-columns: minmax(0,1.08fr) minmax(0,.92fr); gap: 48px; align-items: end; padding-bottom: 27px }
+.hero-intro { padding-bottom: 4px; max-width: 555px }
 .kicker,.eyebrow,.mono,.build-meta,.art-label,.art-caption { font-family: var(--mono); font-size: 11px; letter-spacing: .07em; font-weight: 500 }
 .kicker { display: flex; align-items: center; gap: 10px; color: var(--mint); margin-bottom: 25px; letter-spacing: .105em }
 .signal { display: inline-block; flex: 0 0 7px; width: 7px; height: 7px; background: var(--mint); border-radius: 50%; box-shadow: 0 0 18px #9ee4b991 }
-.hero h1 { font-size: clamp(70px, 6.05vw, 94px); font-weight: 650; letter-spacing: -.075em; line-height: .99 }
-.hero .lead { max-width: 495px; font-size: 18px; line-height: 1.65; margin-top: 24px }
-.hero-actions { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; margin-top: 31px }
+.hero h1 { font-size: clamp(70px, 6.2vw, 94px); font-weight: 650; letter-spacing: -.075em; line-height: .99 }
+.hero .lead { max-width: 535px; font-size: 18px; line-height: 1.65; margin-top: 0 }
+.hero-actions { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; margin-top: 23px }
 .button { display: inline-flex; justify-content: center; align-items: center; gap: 10px; border-radius: 8px; padding: 13px 19px; font-size: 14px; font-weight: 700; min-height: 46px; background: var(--mint); color: #0e2119; transition: background .15s, transform .15s; white-space: nowrap }
 .button:hover { color: #0e2119; background: #c2f4d8; transform: translateY(-2px) }
 .button svg { width: 17px; height: 17px }
 .text-link { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--soft); font-weight: 600 }
 .text-link span { color: var(--mint) }
 .build-meta { margin-top: 15px; color: var(--muted); letter-spacing: .01em; line-height: 1.55 }
-.hero-art { position: relative; width: calc(100% + 24px); margin-left: -10px; align-self: stretch; min-height: 495px; isolation: isolate; overflow: hidden; border-radius: 14px }
-.art-grid { position: absolute; inset: 3% 0 0; background: linear-gradient(90deg, #6ea48d1a 1px, transparent 1px), linear-gradient(#6ea48d1a 1px, transparent 1px); background-size: 44px 44px; transform: perspective(570px) rotateY(-12deg) rotateX(7deg); mask-image: radial-gradient(ellipse at 60% 48%, #000 20%, transparent 76%); opacity: .7; z-index: -2 }
-.art-halo { position: absolute; inset: 0; z-index: -3; background: radial-gradient(ellipse at 62% 48%, #24483f 0, #122723 29%, transparent 67%) }
-.art-label { position: absolute; top: 5%; right: 6%; color: #8fb6a5; display: flex; align-items: center; gap: 8px; z-index: 2; font-size: 10px }
+.hero-art { position: relative; width: calc(100% + 24px); margin-inline: -12px; aspect-ratio: 2.12; isolation: isolate; overflow: hidden; border-radius: 20px }
+.art-grid { position: absolute; inset: 3% 0 0; background: linear-gradient(90deg, #6ea48d21 1px, transparent 1px), linear-gradient(#6ea48d21 1px, transparent 1px); background-size: 52px 52px; transform: perspective(860px) rotateY(-7deg) rotateX(13deg); mask-image: radial-gradient(ellipse at 50% 50%, #000 16%, transparent 76%); opacity: .8; z-index: -2 }
+.art-halo { position: absolute; inset: 0; z-index: -3; background: radial-gradient(ellipse at 56% 45%, #2d5146 0, #142721 35%, transparent 76%) }
+.art-label { position: absolute; top: 11px; left: 3.2%; color: #a7c7b9; display: flex; align-items: center; gap: 9px; z-index: 3; font-size: 10px }
 .art-label .signal { width: 5px; height: 5px; flex-basis: 5px; box-shadow: none }
-.hero-shot { position: absolute; width: 116%; top: 0; left: -8%; height: 100%; overflow: hidden; display: grid; place-items: center; mask-image: linear-gradient(90deg, transparent 2%, #000 16%, #000 76%, transparent 97%), linear-gradient(180deg, transparent 2%, #000 18%, #000 75%, transparent 97%); mask-composite: intersect }
-.hero-shot img { max-width: none; width: 100%; height: auto; filter: brightness(.78) saturate(.83); transform: scale(1.01) }
-.art-caption { position: absolute; bottom: 5%; right: 6%; color: #97b6aa; font-size: 10px }
+.art-divider { display: block; width: 21px; height: 1px; background: #688f7f }
+.hero-shot { position: absolute; width: 91%; left: 4.5%; top: 6%; transform: perspective(1500px) rotateX(5deg) rotateY(-5deg) rotateZ(-1.3deg); transform-origin: 50% 42%; border-radius: 12px; border: 1px solid #6c96806b; overflow: hidden; box-shadow: 0 21px 65px #000b, 0 0 32px #6aa9961d; mask-image: linear-gradient(90deg, transparent 0%, #000 4%, #000 96%, transparent 100%), linear-gradient(180deg, #000 0%, #000 68%, #000b 80%, transparent 94%); mask-composite: intersect }
+.hero-shot img { width: 100%; height: auto; display: block; filter: brightness(1.04) }
+.art-caption { position: absolute; right: 3.2%; bottom: 11px; z-index: 3; color: #afc7bc; font-size: 11px; letter-spacing: .015em; background: #0b1011d9; padding: 7px 10px; border-radius: 5px }
+.caption-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--mint); margin-right: 7px }
 .spec-strip { display: grid; grid-template-columns: repeat(3, 1fr); align-items: center; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 22px 0; gap: 18px; color: #b7c4c0; font-size: 14px }
 .spec-strip span { display: flex; gap: 11px; align-items: center }
 .spec-strip b { color: var(--teal); font: 12px var(--mono) }
@@ -119,13 +122,13 @@ p { color: var(--soft) }
 .release-layout .hash { margin-top: 18px; font-size: 12px; color: var(--muted) }
 .release-layout pre { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 22px; white-space: pre-wrap; overflow-wrap: anywhere; font: 14px/1.75 var(--mono); margin: 0; color: var(--ink) }
 @media (min-width: 1500px) {
-  .hero { min-height: 650px }
+  .hero { padding-top: 70px }
 }
 @media (max-width: 1120px) {
   .shell { width: calc(100% - 72px) }
-  .hero { gap: 10px; min-height: 560px }
+  .hero-copy { gap: 30px }
   .hero h1 { font-size: clamp(59px,7vw,80px) }
-  .hero-art { min-height: 450px; width: calc(100% + 18px) }
+  .hero-art { width: calc(100% + 18px); margin-inline: -9px }
   .hero .lead { font-size: 17px }
   .section-head { gap: 32px }
   .downloads { gap: 40px }
@@ -136,14 +139,14 @@ p { color: var(--soft) }
   .shell { width: calc(100% - 44px) }
   .nav { height: 68px }
   .nav nav { display: none }
-  .hero { min-height: 0; grid-template-columns: 1fr; gap: 8px; padding: 51px 0 20px }
-  .hero-copy { padding: 0 }
+  .hero { padding: 47px 0 20px }
+  .hero-copy { grid-template-columns: 1fr; gap: 20px; padding-bottom: 24px }
   .hero h1 { font-size: clamp(60px,10.5vw,86px); max-width: 650px }
   .hero .lead { max-width: 520px }
-  .hero-art { width: 100%; min-height: 0; height: clamp(300px,62vw,462px); margin: 0 }
-  .hero-shot { width: 116%; left: -8%; }
-  .art-label { top: 8% }
-  .art-caption { bottom: 4% }
+  .hero-art { width: 100%; aspect-ratio: 1.78; margin: 0; border-radius: 12px }
+  .hero-shot { width: 102%; left: -1%; top: 11%; transform: perspective(900px) rotateX(4deg) rotateY(-4deg) rotateZ(-1deg); }
+  .art-label { top: 4px; left: 2%; font-size: 9px }
+  .art-caption { bottom: 4px; right: 2%; font-size: 10px }
   .section { padding-top: 68px }
   .section-head { grid-template-columns: 1fr; gap: 17px; margin-bottom: 24px }
   .section-head > p { justify-self: start; max-width: 560px }
@@ -172,9 +175,10 @@ p { color: var(--soft) }
   .hero .lead { font-size: 16px; margin-top: 20px }
   .hero-actions { margin-top: 24px; gap: 15px }
   .hero-actions .text-link { font-size: 13px }
-  .hero-art { height: 280px }
-  .hero-shot { width: 125%; left: -12.5% }
+  .hero-art { aspect-ratio: 1.55 }
+  .hero-shot { width: 116%; left: -8%; top: 12%; transform: perspective(700px) rotateX(3deg) rotateY(-3deg) rotateZ(-1deg) }
   .art-label,.art-caption { font-size: 9px }
+  .art-caption { bottom: 3px; padding: 5px 6px }
   .spec-strip { grid-template-columns: 1fr; gap: 11px; padding: 19px 0; font-size: 13px }
   .section h2 { font-size: 39px }
   .section-head > p { font-size: 15.5px }

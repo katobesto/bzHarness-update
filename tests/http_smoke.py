@@ -104,6 +104,10 @@ class Smoke(unittest.TestCase):
         self.assertIn(self.legacy.encode(),self.req('GET','/')[2])
         self.assertIn(b'legacy',self.req('GET','/update/'+self.legacy)[2])
         self.assertEqual(self.req('GET','/assets/hero.png')[0],200)
+        actual=self.req('GET','/assets/browser-live.png')
+        self.assertEqual(actual[0],200)
+        self.assertTrue(actual[2].startswith(b'\x89PNG'))
+        self.assertIn(b'/assets/browser-live.png',page)
         self.assertEqual(self.req('GET','/update/download/%2e%2e')[0],404)
     def test_publish_api_and_restart(self):
         self.assertEqual(self.publish(prerelease='true')[0],201)
