@@ -95,7 +95,12 @@ class Smoke(unittest.TestCase):
         self.assertEqual(m['asset']['sha256'],SHA(self.old))
         self.assertEqual(set(m),{'tag','name','notes','publishedAt','asset','repo','source'})
         self.assertEqual(self.req('GET','/update/download/'+self.legacy)[2],self.old)
-        self.assertIn(b'La potencia',self.req('GET','/')[2])
+        page=self.req('GET','/')[2]
+        self.assertIn(b'Tu modelo,',page)
+        self.assertIn(b'/update/download/'+self.legacy.encode(),page)
+        self.assertIn(b'/update/'+self.legacy.encode(),page)
+        self.assertNotIn(b'<!--PRIMARY_ACTION-->',page)
+        self.assertIn(b'La potencia',page)
         self.assertIn(self.legacy.encode(),self.req('GET','/')[2])
         self.assertIn(b'legacy',self.req('GET','/update/'+self.legacy)[2])
         self.assertEqual(self.req('GET','/assets/hero.png')[0],200)
@@ -103,6 +108,9 @@ class Smoke(unittest.TestCase):
     def test_publish_api_and_restart(self):
         self.assertEqual(self.publish(prerelease='true')[0],201)
         self.assertEqual(self.latest()['tag'],self.legacy)
+        page=self.req('GET','/')[2]
+        self.assertIn(b'PRELIMINAR',page)
+        self.assertIn(b'/update/download/'+self.legacy.encode(),page)
         status,_,body=self.publish(version='0.3.0',commit='abcdef2')
         self.assertEqual(status,201)
         m=json.loads(body); self.assertEqual(m['tag'],'v0.3.0-abcdef2')
@@ -147,6 +155,19 @@ class Smoke(unittest.TestCase):
         self.assertEqual(self.latest()['notes'],'Updated notes')
         self.assertEqual(self.req('POST','/admin/logout',headers=h)[0],204)
         self.assertEqual(self.req('POST','/admin/releases/v0.2.0-abcdef1/notes',urllib.parse.urlencode({'name':'x','notes':'x'}),h)[0],401)
+    def test_landing_without_stable_release(self):
+        import shutil
+        shutil.rmtree(self.volume/self.legacy)
+        page=self.req('GET','/')[2]
+        self.assertIn(b'Ver versiones disponibles',page)
+        self.assertNotIn(b'/update/download/',page)
+        self.assertEqual(self.req('GET','/update/latest.json')[0],404)
+        self.assertEqual(self.publish(prerelease='true')[0],201)
+        page=self.req('GET','/')[2]
+        self.assertIn(b'Ver versiones disponibles',page)
+        self.assertIn(b'PRELIMINAR',page)
+        self.assertEqual(self.req('GET','/update/latest.json')[0],404)
+
     def test_missing_credentials_legacy_readonly(self):
         self.stop();self.start(enabled=False)
         self.assertEqual(self.req('GET','/admin')[0],404)
