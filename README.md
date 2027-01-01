@@ -45,13 +45,21 @@ Las rutas de lectura y el formato JSON no cambian. Las versiones anteriores sigu
 
 El formulario de `/admin` admite versión, commit, título, notas, EXE y prerelease. Permite consultar versiones anteriores y editar título/notas sin modificar el binario ni el hash. No puede borrar versiones ni sobreescribirlas. El servidor calcula SHA-256 y tamaño, verifica cabecera PE Windows x64, guarda de forma temporal y publica de forma atómica en el mismo volumen. Nunca ejecuta los archivos.
 
-La API recibe multipart/form-data con campos `version` (X.Y.Z), `commit` (7 hex), `name`, `notes`, `asset` (EXE Windows x64), `prerelease` (opcional, false por defecto) y `sha256` (opcional, se comprueba si se aporta). El token va en Authorization: Bearer. El éxito devuelve el manifiesto público (201, o 200 para reintento con mismo tag/hash/estado). Tags conflictivos dan 409. No se repiten ni se sustituyen releases. Se rechazan versiones estables inferiores a las ya publicadas; se permiten builds distintos de la misma versión. Usa un commit nuevo para que los clientes existentes detecten la actualización. Las notas no son código HTML ejecutable.
+La API recibe multipart/form-data con campos `version` (X.Y.Z), `commit` (7 hex), `name`, `notes`, `asset` (EXE Windows x64), `prerelease` (opcional, false por defecto) y `sha256` (opcional, se comprueba si se aporta). Los campos opcionales `asset_mac_dmg`, `asset_mac_app` y `asset_linux` permiten adjuntar macOS y Linux (ver secciones propias). El token va en Authorization: Bearer. El éxito devuelve el manifiesto público (201, o 200 para reintento con mismo tag/hash/estado). Tags conflictivos dan 409. No se repiten ni se sustituyen releases. Se rechazan versiones estables inferiores a las ya publicadas; se permiten builds distintos de la misma versión. Usa un commit nuevo para que los clientes existentes detecten la actualización. Las notas no son código HTML ejecutable.
 
 Preferible utilizar el script `scripts/publish-release.ps1` del repositorio principal en modo directo, con `BZH_PUBLISH_TOKEN` en la sesión local. Mantener el modo GitHub del script solo durante la transición. No incrustar el token en el código.
 
 ## macOS
 
-Cada release lleva primero el `.exe` de Windows. Después se **adjunta** la compilación de macOS a la misma release (mismo `version` y `commit`, sin `asset`): campos `asset_mac_dmg` (instalable `.dmg`, lo que descarga el usuario), `asset_mac_app` (`.app.tar.gz` con `bzHarness.app` en la raíz; lo usa el auto-update) y `mac_arch` (`arm64`, `x64` o `universal`, por defecto `universal`). Se valida el trailer `koly` del dmg y la cabecera gzip. Un slot ya ocupado con otro hash da 409. El manifiesto añade `mac: {arch, dmg, app}` (cada uno con `name`, `url`, `size`, `sha256`) solo si existe; `asset` sigue siendo Windows, sin cambios para clientes antiguos. Descargas: `/update/download/<tag>/mac-dmg` y `/mac-app`. La web muestra los dos botones de descarga.
+Cada release lleva primero el `.exe` de Windows. Después se **adjunta** la compilación de macOS a la misma release (mismo `version` y `commit`, sin `asset`): campos `asset_mac_dmg` (instalable `.dmg`, lo que descarga el usuario), `asset_mac_app` (`.app.tar.gz` con `bzHarness.app` en la raíz; lo usa el auto-update) y `mac_arch` (`arm64`, `x64` o `universal`, por defecto `universal`). Se valida el trailer `koly` del dmg y la cabecera gzip. Un slot ya ocupado con otro hash da 409. El manifiesto añade `mac: {arch, dmg, app}` (cada uno con `name`, `url`, `size`, `sha256`) solo si existe; `asset` sigue siendo Windows, sin cambios para clientes antiguos. Descargas: `/update/download/<tag>/mac-dmg` y `/mac-app`.
+
+## Linux
+
+Igual que macOS, se **adjunta** a la release de Windows (mismo `version` y `commit`, sin `asset`) con el campo `asset_linux`. Admite `.AppImage`, `.deb`, `.tar.gz` o un binario portable; la validación es por contenido (cabecera ELF, ar `!<arch>`, o gzip). Un solo fichero por release: en Linux no hay auto-update, solo descarga manual. El manifiesto añade `linux: {name, url, size, sha256}` solo si existe. Descarga: `/update/download/<tag>/linux`.
+
+## Descarga pública
+
+La portada (`/`) y la página de cada release muestran **solo la última versión estable**, con un botón por sistema operativo que existe (Windows siempre; macOS si la release trae `.dmg`; Linux si trae compilación). El historial de versiones ya no se publica: queda en el panel de administración (`/admin`) como referencia. Las versiones preliminares no se anuncian en la portada.
 
 ## bzHarness Mini
 

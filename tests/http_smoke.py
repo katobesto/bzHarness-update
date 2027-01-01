@@ -108,6 +108,8 @@ class Smoke(unittest.TestCase):
         self.assertEqual(actual[0],200)
         self.assertTrue(actual[2].startswith(b'\x89PNG'))
         self.assertIn(b'/assets/browser-live.png',page)
+        # El historial público ya no existe: solo la última versión.
+        self.assertNotIn(b'Historial de versiones',page)
         self.assertEqual(self.req('GET','/update/download/%2e%2e')[0],404)
     def test_mini_page(self):
         status,headers,page=self.req('GET','/mini')
@@ -144,7 +146,8 @@ class Smoke(unittest.TestCase):
         self.assertEqual(self.publish(prerelease='true')[0],201)
         self.assertEqual(self.latest()['tag'],self.legacy)
         page=self.req('GET','/')[2]
-        self.assertIn(b'PRELIMINAR',page)
+        # La portada solo anuncia la última estable: las preliminares no se muestran.
+        self.assertNotIn(b'PRELIMINAR',page)
         self.assertIn(b'/update/download/'+self.legacy.encode(),page)
         status,_,body=self.publish(version='0.3.0',commit='abcdef2')
         self.assertEqual(status,201)
@@ -185,6 +188,37 @@ class Smoke(unittest.TestCase):
         self.assertEqual(self.req('GET','/update/download/'+m['tag'])[2],fixture_pe(b'new'))
         self.assertIn(b'mac-dmg',self.req('GET','/')[2])
         self.stop();self.start();self.assertIn('mac',self.latest())
+    def test_linux_attach_and_download(self):
+        def mp(fields,files):
+            b=uuid.uuid4().hex;parts=[]
+            for k,v in fields.items(): parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+            for k,(n,d) in files.items(): parts.extend([f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{n}"\r\n\r\n'.encode(),d,b'\r\n'])
+            parts.append(f'--{b}--\r\n'.encode());return b''.join(parts),f'multipart/form-data; boundary={b}'
+        H=lambda ct:{'Content-Type':ct,'Authorization':'Bearer '+TOKEN}
+        elf=b'\x7fELF'+b'\0'*100          # .AppImage / binario portable
+        deb=b'!<arch>\n'+b'\0'*100        # .deb
+        f=dict(version='0.5.0',commit='abcdef8')
+        # adjuntar linux sin release previa: 404
+        body,ct=mp(f,{'asset_linux':('bz.AppImage',elf)});self.assertEqual(self.req('POST','/api/admin/releases',body,H(ct))[0],404)
+        self.assertEqual(self.publish(version='0.5.0',commit='abcdef8')[0],201)
+        m=self.latest();self.assertNotIn('linux',m)
+        # archivo que no es de Linux: 400
+        body,ct=mp(f,{'asset_linux':('bz.AppImage',b'x'*700)});self.assertEqual(self.req('POST','/api/admin/releases',body,H(ct))[0],400)
+        # adjuntar un AppImage (ELF)
+        body,ct=mp(f,{'asset_linux':('bz.AppImage',elf)})
+        st,_,out=self.req('POST','/api/admin/releases',body,H(ct));self.assertEqual(st,200,out)
+        m=self.latest();self.assertEqual(m['linux']['sha256'],SHA(elf))
+        self.assertEqual(self.req('GET','/update/download/'+m['tag']+'/linux')[2],elf)
+        self.assertEqual(self.req('GET','/update/download/'+m['tag'])[2],fixture_pe(b'new'))
+        # el botón de Linux aparece en la portada
+        self.assertIn(b'/update/download/'+m['tag'].encode()+b'/linux',self.req('GET','/')[2])
+        # adjuntar un .deb sustituye el linux anterior
+        body,ct=mp(f,{'asset_linux':('bz.deb',deb)})
+        st,_,out=self.req('POST','/api/admin/releases',body,H(ct));self.assertEqual(st,200,out)
+        m=self.latest();self.assertEqual(m['linux']['name'],'bz.deb')
+        self.assertEqual(self.req('GET','/update/download/'+m['tag']+'/linux')[2],deb)
+        # persiste tras reinicio
+        self.stop();self.start();self.assertIn('linux',self.latest())
     def test_bad_uploads_not_visible(self):
         self.assertEqual(self.publish(token='wrong')[0],401)
         self.assertEqual(self.publish(sha256='0'*64)[0],400)
@@ -226,7 +260,8 @@ class Smoke(unittest.TestCase):
         self.assertEqual(self.publish(prerelease='true')[0],201)
         page=self.req('GET','/')[2]
         self.assertIn(b'Ver versiones disponibles',page)
-        self.assertIn(b'PRELIMINAR',page)
+        # Sin estable no se anuncia ninguna versión (ni las preliminares).
+        self.assertNotIn(b'PRELIMINAR',page)
         self.assertEqual(self.req('GET','/update/latest.json')[0],404)
 
     def test_missing_credentials_legacy_readonly(self):

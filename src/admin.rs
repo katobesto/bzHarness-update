@@ -228,15 +228,16 @@ async fn panel(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
     <div class="row"><label>Versión<input name="version" placeholder="0.3.0" required maxlength="70"></label><label>Commit (7 hex)<input name="commit" pattern="[0-9a-fA-F]{7}" required maxlength="7"></label></div>
     <label>Título<input name="name" required maxlength="200" placeholder="bzHarness 0.3.0 Windows x64"></label>
     <label>Notas de cambios<textarea name="notes" rows="6" maxlength="65536" required></textarea></label>
-    <label>Ejecutable Windows x64 (vacío = solo adjuntar macOS a una release ya publicada)<input name="asset" type="file" accept=".exe"></label>
+    <label>Ejecutable Windows x64 (vacío = solo adjuntar macOS/Linux a una release ya publicada)<input name="asset" type="file" accept=".exe"></label>
     <div class="row"><label>macOS instalable (.dmg)<input name="asset_mac_dmg" type="file" accept=".dmg"></label><label>macOS actualización (.app.tar.gz)<input name="asset_mac_app" type="file" accept=".gz,.tgz"></label><label>Arquitectura macOS<select name="mac_arch"><option>universal</option><option>arm64</option><option>x64</option></select></label></div>
+    <label>Linux (.AppImage, .deb, .tar.gz o binario)<input name="asset_linux" type="file"></label>
     <p><label><input type="checkbox" name="prerelease" value="true"> Prerelease (no se ofrece en auto-update)</label></p>
     <p id="preview"></p><progress id="progress" max="100" value="0" hidden></progress><button id="submit">Publicar versión</button></form><pre id="result" role="status"></pre></section>"#;
     let script = format!(
         r#"<script>
     const csrf = "{csrf}";
     const form=document.querySelector('#publish'), result=document.querySelector('#result'), progress=document.querySelector('#progress');
-    const preview=()=>{{let f=form.elements.asset.files[0]||form.elements.asset_mac_dmg.files[0]||form.elements.asset_mac_app.files[0];document.querySelector('#preview').textContent='Tag: v'+form.elements.version.value+'-'+form.elements.commit.value+(f?' · '+f.name+' · '+(f.size/1048576).toFixed(2)+' MiB':'');}};
+    const preview=()=>{{let f=form.elements.asset.files[0]||form.elements.asset_mac_dmg.files[0]||form.elements.asset_mac_app.files[0]||form.elements.asset_linux.files[0];document.querySelector('#preview').textContent='Tag: v'+form.elements.version.value+'-'+form.elements.commit.value+(f?' · '+f.name+' · '+(f.size/1048576).toFixed(2)+' MiB':'');}};
     form.addEventListener('input',preview);
     form.addEventListener('submit',e=>{{e.preventDefault();preview();if(!confirm('¿Publicar esta versión?'))return;
       const button=document.querySelector('#submit');button.disabled=true;progress.hidden=false;progress.value=0;result.textContent='Subiendo…';
@@ -435,6 +436,35 @@ async fn check_gzip(file: &FsPath) -> Result<()> {
     Ok(())
 }
 
+/// Linux: .deb (ar), .tar.gz (gzip), .AppImage o binario portable (ELF).
+async fn check_linux(file: &FsPath, name: &str) -> Result<()> {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        return check_gzip(file).await;
+    }
+    if lower.ends_with(".deb") {
+        return check_ar(file).await;
+    }
+    // .AppImage o binario portable sin extensión: cabecera ELF.
+    check_elf(file).await
+}
+
+async fn check_elf(file: &FsPath) -> Result<()> {
+    let mut f = tokio::fs::File::open(file).await.map_err(storage)?;
+    let mut m = [0u8; 4];
+    f.read_exact(&mut m).await.map_err(|_| bad("El archivo no es un binario de Linux"))?;
+    if m != [0x7f, b'E', b'L', b'F'] { return Err(bad("El archivo no es un binario ELF de Linux")); }
+    Ok(())
+}
+
+async fn check_ar(file: &FsPath) -> Result<()> {
+    let mut f = tokio::fs::File::open(file).await.map_err(storage)?;
+    let mut m = [0u8; 8];
+    f.read_exact(&mut m).await.map_err(|_| bad("El archivo no es un .deb"))?;
+    if &m != b"!<arch>\n" { return Err(bad("El archivo no es un .deb")); }
+    Ok(())
+}
+
 struct Upload { key: String, name: String, size: u64, sha256: String, path: std::path::PathBuf }
 
 async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> Result<Response> {
@@ -448,7 +478,7 @@ async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> R
     let mut uploads: Vec<Upload> = Vec::new();
     while let Some(mut f) = body.next_field().await.map_err(multipart_error)? {
         let key = f.name().ok_or_else(|| bad("Campo sin nombre"))?.to_owned();
-        if matches!(key.as_str(), "asset" | "asset_mac_dmg" | "asset_mac_app") {
+        if matches!(key.as_str(), "asset" | "asset_mac_dmg" | "asset_mac_app" | "asset_linux") {
             if uploads.iter().any(|u| u.key == key) {
                 return Err(bad("Un solo archivo por campo"));
             }
@@ -465,6 +495,9 @@ async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> R
             let ext_ok = match key.as_str() {
                 "asset" => lower.ends_with(".exe"),
                 "asset_mac_dmg" => lower.ends_with(".dmg"),
+                // Linux admite .AppImage, .deb, .tar.gz o binario portable; la validación
+                // real es por contenido (check_linux), así que aquí no se restringe la extensión.
+                "asset_linux" => true,
                 _ => lower.ends_with(".tar.gz") || lower.ends_with(".tgz"),
             };
             if !crate::safe_name(&name) || !ext_ok || name == "release.json" {
@@ -489,6 +522,7 @@ async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> R
             match key.as_str() {
                 "asset" => check_pe(&payload).await?,
                 "asset_mac_dmg" => check_dmg(&payload).await?,
+                "asset_linux" => check_linux(&payload, &name).await?,
                 _ => check_gzip(&payload).await?,
             }
             uploads.push(Upload { key, name, size: size as u64, sha256: format!("{:x}", sha.finalize()), path: payload });
@@ -517,6 +551,7 @@ async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> R
     let win = take(&mut uploads, "asset");
     let mac_dmg = take(&mut uploads, "asset_mac_dmg");
     let mac_app = take(&mut uploads, "asset_mac_app");
+    let linux = take(&mut uploads, "asset_linux");
     let version = fields
         .remove("version")
         .ok_or_else(|| bad("Falta versión"))?;
@@ -536,38 +571,46 @@ async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> R
     let _lock = st.publish_lock.lock().await;
     let dest = st.dir.join(&tag);
 
-    // Modo «adjuntar»: sin ejecutable de Windows y con archivos de macOS, sobre una release ya publicada.
+    // Modo «adjuntar»: sin ejecutable de Windows y con archivos de macOS y/o Linux,
+    // sobre una release ya publicada.
     if win.is_none() {
-        let mac_new = mac_new.ok_or_else(|| bad("Falta ejecutable"))?;
+        if mac_new.is_none() && linux.is_none() {
+            return Err(bad("Falta ejecutable"));
+        }
         let mut existing = find_tag(&st, &tag).await.ok_or((
             StatusCode::NOT_FOUND,
-            "Para adjuntar macOS, publica antes la release de Windows con el mismo versión y commit",
+            "Para adjuntar macOS o Linux, publica antes la release de Windows con la misma versión y commit",
         ))?;
-        let slot_taken = |old: &Option<crate::FileInfo>, new: &Option<crate::FileInfo>| match (old, new) {
-            (Some(o), Some(n)) => o.sha256 != n.sha256,
-            _ => false,
-        };
-        if let Some(old) = existing.mac.as_ref() {
-            if old.arch != mac_new.arch || slot_taken(&old.dmg, &mac_new.dmg) || slot_taken(&old.app, &mac_new.app) {
-                return Err((StatusCode::CONFLICT, "Esa release ya tiene otra compilación de macOS; publica otro commit"));
+        if let Some(mac_new) = mac_new {
+            let slot_taken = |old: &Option<crate::FileInfo>, new: &Option<crate::FileInfo>| match (old, new) {
+                (Some(o), Some(n)) => o.sha256 != n.sha256,
+                _ => false,
+            };
+            if let Some(old) = existing.mac.as_ref() {
+                if old.arch != mac_new.arch || slot_taken(&old.dmg, &mac_new.dmg) || slot_taken(&old.app, &mac_new.app) {
+                    return Err((StatusCode::CONFLICT, "Esa release ya tiene otra compilación de macOS; publica otro commit"));
+                }
             }
+            let merged = crate::MacBuild {
+                arch: mac_new.arch.clone(),
+                dmg: mac_new.dmg.clone().or_else(|| existing.mac.as_ref().and_then(|m| m.dmg.clone())),
+                app: mac_new.app.clone().or_else(|| existing.mac.as_ref().and_then(|m| m.app.clone())),
+            };
+            existing.mac = Some(merged);
         }
-        let merged = crate::MacBuild {
-            arch: mac_new.arch.clone(),
-            dmg: mac_new.dmg.clone().or_else(|| existing.mac.as_ref().and_then(|m| m.dmg.clone())),
-            app: mac_new.app.clone().or_else(|| existing.mac.as_ref().and_then(|m| m.app.clone())),
-        };
-        for u in [mac_dmg.as_ref(), mac_app.as_ref()].into_iter().flatten() {
+        if let Some(l) = linux.as_ref() {
+            existing.linux = Some(to_file(l));
+        }
+        for u in [mac_dmg.as_ref(), mac_app.as_ref(), linux.as_ref()].into_iter().flatten() {
             tokio::fs::rename(&u.path, dest.join(&u.name)).await.map_err(storage)?;
         }
-        existing.mac = Some(merged);
         let tmp = tempfile::NamedTempFile::new_in(&dest).map_err(storage)?;
         let mut file = tokio::fs::File::create(tmp.path()).await.map_err(storage)?;
         file.write_all(&serde_json::to_vec_pretty(&existing).map_err(storage)?).await.map_err(storage)?;
         file.sync_all().await.map_err(storage)?;
         drop(file);
         tokio::fs::rename(tmp.path(), dest.join("release.json")).await.map_err(storage)?;
-        println!("macos adjuntado via={via} tag={}", existing.tag);
+        println!("adjuntado via={via} tag={}", existing.tag);
         return Ok((StatusCode::OK, Json(manifest(&st, &existing))).into_response());
     }
 
@@ -606,6 +649,7 @@ async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> R
         sha256,
         prerelease,
         mac: mac_new,
+        linux: linux.as_ref().map(to_file),
         published_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
     };
     if dest.exists() {
@@ -643,7 +687,7 @@ async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> R
     }
     // La fecha representa la publicación, no el inicio de la subida.
     release.published_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    for u in [Some(&win), mac_dmg.as_ref(), mac_app.as_ref()].into_iter().flatten() {
+    for u in [Some(&win), mac_dmg.as_ref(), mac_app.as_ref(), linux.as_ref()].into_iter().flatten() {
         tokio::fs::rename(&u.path, temp.path().join(&u.name)).await.map_err(storage)?;
     }
     let bytes = serde_json::to_vec_pretty(&release).map_err(storage)?;
