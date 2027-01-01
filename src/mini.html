@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1011">
+  <link rel="icon" type="image/png" href="/assets/icon.png?v=1">
+  <meta name="description" content="bzHarness Mini: el agente de programación de bzHarness en tu terminal, para Windows, macOS y Linux.">
+  <title>bzHarness Mini — El agente, en tu terminal.</title>
+  <style>/* SITE_CSS */
+.mini-shot { border: 1px solid #30403c; border-radius: 14px; overflow: hidden; background: #080808 }
+.mini-shot img { width: 100% }
+.mini-shot figcaption { border-top: 1px solid var(--line); padding: 12px 18px; color: var(--muted); font-size: 12px }
+.steps { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line) }
+.steps li { border-bottom: 1px solid var(--line); padding: 20px 0; color: var(--soft); font-size: 15px }
+.steps b { display: block; color: var(--ink); font-size: 18px; margin-bottom: 4px }
+.steps code { font: 13px var(--mono); color: var(--mint) }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#contenido">Saltar al contenido</a>
+  <header class="site-header">
+    <div class="shell nav">
+      <a class="brand" href="/" aria-label="bzHarness, inicio">
+        <span class="brand-mark" aria-hidden="true"><img src="/assets/icon.png?v=1" alt="" width="35" height="35"></span>
+        <span>bz<span class="brand-harness">Harness</span><small>BY BENZO</small></span>
+      </a>
+      <nav aria-label="Navegación principal"><a href="/">bzHarness</a><a href="#enfoque">El enfoque</a><a href="#empezar">Puesta en marcha</a></nav>
+      <a class="nav-action" href="/">← App de escritorio</a>
+    </div>
+  </header>
+  <main id="contenido">
+    <section class="hero shell" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <div class="hero-heading">
+          <div class="kicker"><span class="signal" aria-hidden="true"></span> BZHARNESS MINI · PARA TERMINAL</div>
+          <h1 id="hero-title">El agente,<br><em>en tu terminal.</em></h1>
+        </div>
+        <div class="hero-intro">
+          <p class="lead">bzHarness Mini lee y edita archivos, ejecuta comandos y comprueba el resultado sin salir de la consola. Conecta el modelo que quieras, abre una carpeta y pídele la tarea.</p>
+          <div class="hero-actions"><a class="button" href="#empezar">Puesta en marcha</a><a class="text-link" href="/">Prefiero la app de escritorio <span aria-hidden="true">→</span></a></div>
+          <p class="build-meta">Windows · macOS · Linux</p>
+        </div>
+      </div>
+      <figure class="mini-shot">
+        <img src="/assets/mini-tui.png?v=1" width="2240" height="1296" fetchpriority="high" alt="bzHarness Mini en la terminal: el agente corrige una función, muestra el archivo modificado y las pruebas terminan bien.">
+        <figcaption>Captura real de la interfaz. Las respuestas del modelo son de demostración.</figcaption>
+      </figure>
+    </section>
+    <section id="enfoque" class="shell section" aria-labelledby="approach-title">
+      <div class="section-head">
+        <div><p class="eyebrow"><span>01</span> / EL ENFOQUE</p><h2 id="approach-title">Lo mismo,<br><em>sin ventanas.</em></h2></div>
+        <p>La versión mini comparte ideas y memoria de usuario con la app de escritorio. Es la opción para quien ya trabaja en la terminal.</p>
+      </div>
+      <div class="principles">
+        <article class="principle">
+          <div class="feature-top"><span class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M4 5h16v14H4zM7 9l3 3-3 3m6 0h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="mono">01 / TERMINAL</span></div>
+          <h3>Vive en tu consola.</h3>
+          <p>Chat, actividad y archivos modificados en una sola pantalla, con ratón y teclado. También funciona en modo línea, para tuberías y sesiones SSH.</p>
+        </article>
+        <article class="principle">
+          <div class="feature-top"><span class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6zM9 12l2 2 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="mono">02 / CONTROL</span></div>
+          <h3>Tú pones los límites.</h3>
+          <p>El modo Plan solo lee. En Build, las rutas fuera del proyecto piden permiso y los comandos de sistema están bloqueados.</p>
+        </article>
+        <article class="principle">
+          <div class="feature-top"><span class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M12 7v5l3 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="mono">03 / SIN ESPERAS</span></div>
+          <h3>No se queda colgado.</h3>
+          <p>Detecta los comandos que esperan una respuesta por teclado o dejan de avanzar, los detiene y se lo explica al modelo para que siga por otro camino.</p>
+        </article>
+      </div>
+    </section>
+    <section id="empezar" class="shell section downloads" aria-labelledby="start-title">
+      <div class="download-intro">
+        <p class="eyebrow"><span>02</span> / PUESTA EN MARCHA</p>
+        <h2 id="start-title">Abre.<br>Conecta.<br><em>Pide.</em></h2>
+        <p>Funciona con cualquier servidor compatible con OpenAI (llama.cpp, vLLM, LM Studio, Ollama…) y con una cuenta de ChatGPT/Codex.</p>
+      </div>
+      <div class="release-area">
+        <section class="latest-release" aria-label="Estado de las descargas"><div class="release-top"><span>DESCARGAS</span></div><h3>En preparación.</h3><p class="release-meta">Los ejecutables para Windows, macOS y Linux se publicarán aquí.</p></section>
+        <ol class="steps">
+          <li><b>Abre tu proyecto</b>Ejecuta bzHarness Mini en la carpeta en la que quieres trabajar.</li>
+          <li><b>Conecta tu modelo</b>Pulsa <code>F10</code> e indica la URL del servidor, el token si lo pide y el modelo.</li>
+          <li><b>Pide la tarea</b>Con <code>Tab</code> eliges entre Plan, que solo lee, y Build, que actúa.</li>
+        </ol>
+        <p class="fineprint">El resultado depende del modelo. Revisa los cambios, sobre todo con datos sensibles.</p>
+      </div>
+    </section>
+  </main>
+  <footer class="shell footer">
+    <div><a class="brand footer-brand" href="/" aria-label="bzHarness, inicio"><img class="brand-logo" src="/assets/icon.png?v=1" alt="" width="28" height="28">bz<span class="brand-harness">Harness</span></a><p>Ligero, local y directo.</p></div>
+    <p>Un proyecto de Benzo<br><a href="#contenido">Volver arriba ↑</a></p>
+  </footer>
+</body>
+</html>

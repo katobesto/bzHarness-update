@@ -5,6 +5,7 @@ Servidor Rust (Axum). La web pública y el auto-update utilizan el mismo volumen
 | Ruta | Función |
 |---|---|
 | `GET /` | Página del producto, descarga estable y listado de releases. |
+| `GET /mini` | Página informativa de bzHarness Mini (terminal); independiente del auto-update. |
 | `GET /update/latest.json` | Manifiesto de la última release estable; no se anuncia una prerelease. |
 | `GET /update/<tag>` | Página con notas, hash y descarga. |
 | `GET /update/download/<tag>` | Descarga en streaming desde disco. |
