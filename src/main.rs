@@ -4,6 +4,7 @@
 //!
 //!   GET /                      → página de producto (descarga del último release)
 //!   GET /mini                  → página de bzHarness Mini (terminal)
+//!   GET /mini/download/<so>    → ejecutable de Mini (windows, linux)
 //!   GET /update/latest.json    → manifiesto del release más reciente (JSON, sin caché tras publicar)
 //!   GET /update/<tag>          → página de un release concreto
 //!   GET /update/download/<tag> → el .exe del release (streaming desde disco)
@@ -313,10 +314,33 @@ async fn index(AxumState(st): AxumState<Arc<AppState>>) -> impl IntoResponse {
     ([(header::CACHE_CONTROL, "no-store")], Html(html)).into_response()
 }
 
-/// Página de bzHarness Mini (la versión de terminal). Informativa: no lee el
-/// volumen ni interviene en el auto-update de la app de escritorio.
+/// Página de bzHarness Mini (la versión de terminal). No lee el volumen ni
+/// interviene en el auto-update de la app de escritorio.
 async fn mini_page() -> impl IntoResponse {
     Html(MINI_HTML.replace("/* SITE_CSS */", SITE_CSS))
+}
+
+/// Ejecutables de Mini. Van dentro de la imagen (carpeta `mini/` del repo), no en
+/// el volumen: así `/update/latest.json` nunca puede anunciarlos.
+async fn mini_download(Path(platform): Path<String>) -> Response {
+    let name = match platform.as_str() {
+        "windows" => "bzharness-mini-0.1.0-windows-x64.zip",
+        "linux" => "bzharness-mini-0.1.0-linux-x64.tar.gz",
+        _ => return (StatusCode::NOT_FOUND, "descarga no disponible para esa plataforma").into_response(),
+    };
+    let Ok(file) = tokio::fs::File::open(web_dir().join("mini").join(name)).await else {
+        return (StatusCode::NOT_FOUND, "descarga no disponible").into_response();
+    };
+    let Ok(metadata) = file.metadata().await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "descarga no disponible").into_response();
+    };
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, metadata.len())
+        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""))
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(tokio_util::io::ReaderStream::new(file)))
+        .unwrap()
 }
 
 async fn health() -> impl IntoResponse { Json(serde_json::json!({"ok": true})) }
@@ -343,6 +367,7 @@ fn app(st: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/mini", get(mini_page))
+        .route("/mini/download/{platform}", get(mini_download))
         .route("/assets/{file}", get(asset_file))
         .route("/update/latest.json", get(latest_json))
         .route("/update/{tag}", get(release_page))

@@ -4,6 +4,7 @@ COPY Cargo.toml Cargo.lock* ./
 RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && cargo build --release --locked 2>/dev/null || true
 COPY src ./src
 COPY assets ./assets
+COPY mini ./mini
 RUN touch src/main.rs && cargo build --release --locked
 
 FROM debian:bookworm-slim
@@ -12,6 +13,7 @@ WORKDIR /app
 COPY --from=build /src/target/release/bzsite /app/bzsite
 # BZH_WEB_DIR=/app, así que /assets/<fichero> se sirve desde /app/assets.
 COPY --from=build /src/assets /app/assets
+COPY --from=build /src/mini /app/mini
 # BZH_SYNC_SECONDS: intervalo del mirror legacy (0 = deshabilitado).
 # Al configurar credenciales de publicación directa, el mirror se desactiva automáticamente.
 # El volumen /releases es persistente; no se sustituye al desplegar.
