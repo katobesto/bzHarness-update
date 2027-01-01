@@ -228,14 +228,15 @@ async fn panel(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
     <div class="row"><label>Versión<input name="version" placeholder="0.3.0" required maxlength="70"></label><label>Commit (7 hex)<input name="commit" pattern="[0-9a-fA-F]{7}" required maxlength="7"></label></div>
     <label>Título<input name="name" required maxlength="200" placeholder="bzHarness 0.3.0 Windows x64"></label>
     <label>Notas de cambios<textarea name="notes" rows="6" maxlength="65536" required></textarea></label>
-    <label>Ejecutable Windows x64<input name="asset" type="file" accept=".exe" required></label>
+    <label>Ejecutable Windows x64 (vacío = solo adjuntar macOS a una release ya publicada)<input name="asset" type="file" accept=".exe"></label>
+    <div class="row"><label>macOS instalable (.dmg)<input name="asset_mac_dmg" type="file" accept=".dmg"></label><label>macOS actualización (.app.tar.gz)<input name="asset_mac_app" type="file" accept=".gz,.tgz"></label><label>Arquitectura macOS<select name="mac_arch"><option>universal</option><option>arm64</option><option>x64</option></select></label></div>
     <p><label><input type="checkbox" name="prerelease" value="true"> Prerelease (no se ofrece en auto-update)</label></p>
     <p id="preview"></p><progress id="progress" max="100" value="0" hidden></progress><button id="submit">Publicar versión</button></form><pre id="result" role="status"></pre></section>"#;
     let script = format!(
         r#"<script>
     const csrf = "{csrf}";
     const form=document.querySelector('#publish'), result=document.querySelector('#result'), progress=document.querySelector('#progress');
-    const preview=()=>{{let f=form.elements.asset.files[0];document.querySelector('#preview').textContent='Tag: v'+form.elements.version.value+'-'+form.elements.commit.value+(f?' · '+f.name+' · '+(f.size/1048576).toFixed(2)+' MiB':'');}};
+    const preview=()=>{{let f=form.elements.asset.files[0]||form.elements.asset_mac_dmg.files[0]||form.elements.asset_mac_app.files[0];document.querySelector('#preview').textContent='Tag: v'+form.elements.version.value+'-'+form.elements.commit.value+(f?' · '+f.name+' · '+(f.size/1048576).toFixed(2)+' MiB':'');}};
     form.addEventListener('input',preview);
     form.addEventListener('submit',e=>{{e.preventDefault();preview();if(!confirm('¿Publicar esta versión?'))return;
       const button=document.querySelector('#submit');button.disabled=true;progress.hidden=false;progress.value=0;result.textContent='Subiendo…';
@@ -414,6 +415,28 @@ async fn check_pe(file: &FsPath) -> Result<()> {
     Ok(())
 }
 
+/// dmg: el trailer de 512 bytes del final empieza por «koly».
+async fn check_dmg(file: &FsPath) -> Result<()> {
+    let mut f = tokio::fs::File::open(file).await.map_err(storage)?;
+    let len = f.metadata().await.map_err(storage)?.len();
+    if len < 512 { return Err(bad("El archivo no es un .dmg")); }
+    f.seek(std::io::SeekFrom::Start(len - 512)).await.map_err(storage)?;
+    let mut tail = [0u8; 4];
+    f.read_exact(&mut tail).await.map_err(|_| bad("El archivo no es un .dmg"))?;
+    if &tail != b"koly" { return Err(bad("El archivo no es un .dmg de macOS")); }
+    Ok(())
+}
+
+async fn check_gzip(file: &FsPath) -> Result<()> {
+    let mut f = tokio::fs::File::open(file).await.map_err(storage)?;
+    let mut m = [0u8; 2];
+    f.read_exact(&mut m).await.map_err(|_| bad("El archivo no es .tar.gz"))?;
+    if m != [0x1f, 0x8b] { return Err(bad("El archivo no es .tar.gz")); }
+    Ok(())
+}
+
+struct Upload { key: String, name: String, size: u64, sha256: String, path: std::path::PathBuf }
+
 async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> Result<Response> {
     tokio::fs::create_dir_all(&st.dir).await.map_err(storage)?;
     // TempDir limpia tras desconexión/error; el prefijo oculto no se lista.
@@ -421,22 +444,33 @@ async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> R
         .prefix(".upload-")
         .tempdir_in(&st.dir)
         .map_err(storage)?;
-    let payload = temp.path().join("payload");
     let mut fields = HashMap::<String, String>::new();
-    let mut upload = None;
+    let mut uploads: Vec<Upload> = Vec::new();
     while let Some(mut f) = body.next_field().await.map_err(multipart_error)? {
         let key = f.name().ok_or_else(|| bad("Campo sin nombre"))?.to_owned();
-        if key == "asset" {
-            if upload.is_some() {
-                return Err(bad("Un solo ejecutable por publicación"));
+        if matches!(key.as_str(), "asset" | "asset_mac_dmg" | "asset_mac_app") {
+            if uploads.iter().any(|u| u.key == key) {
+                return Err(bad("Un solo archivo por campo"));
             }
             let name = f
                 .file_name()
                 .ok_or_else(|| bad("Falta nombre de archivo"))?
                 .to_owned();
-            if !crate::safe_name(&name) || !name.to_ascii_lowercase().ends_with(".exe") {
-                return Err(bad("Nombre de ejecutable inválido"));
+            if name.is_empty() {
+                // Input de archivo vacío en el formulario: se ignora.
+                while f.chunk().await.map_err(multipart_error)?.is_some() {}
+                continue;
             }
+            let lower = name.to_ascii_lowercase();
+            let ext_ok = match key.as_str() {
+                "asset" => lower.ends_with(".exe"),
+                "asset_mac_dmg" => lower.ends_with(".dmg"),
+                _ => lower.ends_with(".tar.gz") || lower.ends_with(".tgz"),
+            };
+            if !crate::safe_name(&name) || !ext_ok || name == "release.json" {
+                return Err(bad("Nombre de archivo inválido"));
+            }
+            let payload = temp.path().join(format!("payload-{key}"));
             let mut out = tokio::fs::File::create(&payload).await.map_err(storage)?;
             let mut sha = Sha256::new();
             let mut size = 0usize;
@@ -452,12 +486,16 @@ async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> R
             }
             out.sync_all().await.map_err(storage)?;
             drop(out);
-            check_pe(&payload).await?;
-            upload = Some((name, size as u64, format!("{:x}", sha.finalize())));
+            match key.as_str() {
+                "asset" => check_pe(&payload).await?,
+                "asset_mac_dmg" => check_dmg(&payload).await?,
+                _ => check_gzip(&payload).await?,
+            }
+            uploads.push(Upload { key, name, size: size as u64, sha256: format!("{:x}", sha.finalize()), path: payload });
         } else {
             if !matches!(
                 key.as_str(),
-                "version" | "commit" | "name" | "notes" | "prerelease" | "sha256"
+                "version" | "commit" | "name" | "notes" | "prerelease" | "sha256" | "mac_arch"
             ) || fields.contains_key(&key)
             {
                 return Err(bad("Campo desconocido o duplicado"));
@@ -475,7 +513,10 @@ async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> R
             );
         }
     }
-    let (asset, size, sha256) = upload.ok_or_else(|| bad("Falta ejecutable"))?;
+    let take = |uploads: &mut Vec<Upload>, key: &str| uploads.iter().position(|u| u.key == key).map(|i| uploads.remove(i));
+    let win = take(&mut uploads, "asset");
+    let mac_dmg = take(&mut uploads, "asset_mac_dmg");
+    let mac_app = take(&mut uploads, "asset_mac_app");
     let version = fields
         .remove("version")
         .ok_or_else(|| bad("Falta versión"))?;
@@ -484,6 +525,54 @@ async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> R
         .ok_or_else(|| bad("Falta commit"))?
         .to_ascii_lowercase();
     let tag = checked_tag(&version, &commit)?;
+    let mac_arch = fields.remove("mac_arch").unwrap_or_else(|| "universal".into());
+    if !matches!(mac_arch.as_str(), "arm64" | "x64" | "universal") {
+        return Err(bad("mac_arch inválido (arm64, x64 o universal)"));
+    }
+    let to_file = |u: &Upload| crate::FileInfo { name: u.name.clone(), size: u.size, sha256: u.sha256.clone() };
+    let mac_new = if mac_dmg.is_some() || mac_app.is_some() {
+        Some(crate::MacBuild { arch: mac_arch, dmg: mac_dmg.as_ref().map(to_file), app: mac_app.as_ref().map(to_file) })
+    } else { None };
+    let _lock = st.publish_lock.lock().await;
+    let dest = st.dir.join(&tag);
+
+    // Modo «adjuntar»: sin ejecutable de Windows y con archivos de macOS, sobre una release ya publicada.
+    if win.is_none() {
+        let mac_new = mac_new.ok_or_else(|| bad("Falta ejecutable"))?;
+        let mut existing = find_tag(&st, &tag).await.ok_or((
+            StatusCode::NOT_FOUND,
+            "Para adjuntar macOS, publica antes la release de Windows con el mismo versión y commit",
+        ))?;
+        let slot_taken = |old: &Option<crate::FileInfo>, new: &Option<crate::FileInfo>| match (old, new) {
+            (Some(o), Some(n)) => o.sha256 != n.sha256,
+            _ => false,
+        };
+        if let Some(old) = existing.mac.as_ref() {
+            if old.arch != mac_new.arch || slot_taken(&old.dmg, &mac_new.dmg) || slot_taken(&old.app, &mac_new.app) {
+                return Err((StatusCode::CONFLICT, "Esa release ya tiene otra compilación de macOS; publica otro commit"));
+            }
+        }
+        let merged = crate::MacBuild {
+            arch: mac_new.arch.clone(),
+            dmg: mac_new.dmg.clone().or_else(|| existing.mac.as_ref().and_then(|m| m.dmg.clone())),
+            app: mac_new.app.clone().or_else(|| existing.mac.as_ref().and_then(|m| m.app.clone())),
+        };
+        for u in [mac_dmg.as_ref(), mac_app.as_ref()].into_iter().flatten() {
+            tokio::fs::rename(&u.path, dest.join(&u.name)).await.map_err(storage)?;
+        }
+        existing.mac = Some(merged);
+        let tmp = tempfile::NamedTempFile::new_in(&dest).map_err(storage)?;
+        let mut file = tokio::fs::File::create(tmp.path()).await.map_err(storage)?;
+        file.write_all(&serde_json::to_vec_pretty(&existing).map_err(storage)?).await.map_err(storage)?;
+        file.sync_all().await.map_err(storage)?;
+        drop(file);
+        tokio::fs::rename(tmp.path(), dest.join("release.json")).await.map_err(storage)?;
+        println!("macos adjuntado via={via} tag={}", existing.tag);
+        return Ok((StatusCode::OK, Json(manifest(&st, &existing))).into_response());
+    }
+
+    let win = win.unwrap();
+    let (asset, size, sha256) = (win.name.clone(), win.size, win.sha256.clone());
     let name = fields
         .remove("name")
         .filter(|s| !s.trim().is_empty() && s.len() <= 200)
@@ -516,10 +605,9 @@ async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> R
         size,
         sha256,
         prerelease,
+        mac: mac_new,
         published_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
     };
-    let _lock = st.publish_lock.lock().await;
-    let dest = st.dir.join(&tag);
     if dest.exists() {
         if let Some(existing) = find_tag(&st, &tag).await {
             if existing.sha256 == release.sha256
@@ -555,9 +643,9 @@ async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> R
     }
     // La fecha representa la publicación, no el inicio de la subida.
     release.published_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    tokio::fs::rename(&payload, temp.path().join(&release.asset))
-        .await
-        .map_err(storage)?;
+    for u in [Some(&win), mac_dmg.as_ref(), mac_app.as_ref()].into_iter().flatten() {
+        tokio::fs::rename(&u.path, temp.path().join(&u.name)).await.map_err(storage)?;
+    }
     let bytes = serde_json::to_vec_pretty(&release).map_err(storage)?;
     let mut file = tokio::fs::File::create(temp.path().join("release.json"))
         .await
@@ -565,7 +653,7 @@ async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> R
     file.write_all(&bytes).await.map_err(storage)?;
     file.sync_all().await.map_err(storage)?;
     drop(file);
-    // El rename dentro del mismo volumen publica directorio, asset y manifiesto juntos.
+    // El rename dentro del mismo volumen publica directorio, assets y manifiesto juntos.
     tokio::fs::rename(temp.path(), &dest)
         .await
         .map_err(storage)?;

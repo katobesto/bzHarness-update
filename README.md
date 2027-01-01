@@ -47,6 +47,10 @@ La API recibe multipart/form-data con campos `version` (X.Y.Z), `commit` (7 hex)
 
 Preferible utilizar el script `scripts/publish-release.ps1` del repositorio principal en modo directo, con `BZH_PUBLISH_TOKEN` en la sesión local. Mantener el modo GitHub del script solo durante la transición. No incrustar el token en el código.
 
+## macOS
+
+Cada release lleva primero el `.exe` de Windows. Después se **adjunta** la compilación de macOS a la misma release (mismo `version` y `commit`, sin `asset`): campos `asset_mac_dmg` (instalable `.dmg`, lo que descarga el usuario), `asset_mac_app` (`.app.tar.gz` con `bzHarness.app` en la raíz; lo usa el auto-update) y `mac_arch` (`arm64`, `x64` o `universal`, por defecto `universal`). Se valida el trailer `koly` del dmg y la cabecera gzip. Un slot ya ocupado con otro hash da 409. El manifiesto añade `mac: {arch, dmg, app}` (cada uno con `name`, `url`, `size`, `sha256`) solo si existe; `asset` sigue siendo Windows, sin cambios para clientes antiguos. Descargas: `/update/download/<tag>/mac-dmg` y `/mac-app`. La web muestra los dos botones de descarga.
+
 ## Almacenamiento y recuperación
 
 ```text

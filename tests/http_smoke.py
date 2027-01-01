@@ -128,6 +128,32 @@ class Smoke(unittest.TestCase):
         self.stop();self.start()
         self.assertEqual(self.latest()['tag'],m['tag'])
         self.assertEqual(self.req('GET','/update/download/'+self.legacy)[2],self.old)
+    def test_macos_attach_and_download(self):
+        def mp(fields,files):
+            b=uuid.uuid4().hex;parts=[]
+            for k,v in fields.items(): parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+            for k,(n,d) in files.items(): parts.extend([f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{n}"\r\n\r\n'.encode(),d,b'\r\n'])
+            parts.append(f'--{b}--\r\n'.encode());return b''.join(parts),f'multipart/form-data; boundary={b}'
+        H=lambda ct:{'Content-Type':ct,'Authorization':'Bearer '+TOKEN}
+        dmg=b'D'*100+b'koly'+b'\0'*508
+        tgz=b'\x1f\x8b'+b'T'*100
+        f=dict(version='0.4.0',commit='abcdef9')
+        # adjuntar sin release previa: 404
+        body,ct=mp(f,{'asset_mac_dmg':('bz.dmg',dmg)});self.assertEqual(self.req('POST','/api/admin/releases',body,H(ct))[0],404)
+        self.assertEqual(self.publish(version='0.4.0',commit='abcdef9')[0],201)
+        m=self.latest();self.assertNotIn('mac',m)
+        # archivo que no es dmg
+        body,ct=mp(f,{'asset_mac_dmg':('bz.dmg',b'x'*700)});self.assertEqual(self.req('POST','/api/admin/releases',body,H(ct))[0],400)
+        body,ct=mp({**f,'mac_arch':'arm64'},{'asset_mac_dmg':('bz.dmg',dmg),'asset_mac_app':('bz.app.tar.gz',tgz)})
+        st,_,out=self.req('POST','/api/admin/releases',body,H(ct));self.assertEqual(st,200,out)
+        m=self.latest();self.assertEqual(m['mac']['arch'],'arm64')
+        self.assertEqual(m['mac']['dmg']['sha256'],SHA(dmg))
+        self.assertEqual(self.req('GET','/update/download/'+m['tag']+'/mac-dmg')[2],dmg)
+        self.assertEqual(self.req('GET','/update/download/'+m['tag']+'/mac-app')[2],tgz)
+        self.assertEqual(self.req('GET','/update/download/'+m['tag']+'/otro')[0],404)
+        self.assertEqual(self.req('GET','/update/download/'+m['tag'])[2],fixture_pe(b'new'))
+        self.assertIn(b'mac-dmg',self.req('GET','/')[2])
+        self.stop();self.start();self.assertIn('mac',self.latest())
     def test_bad_uploads_not_visible(self):
         self.assertEqual(self.publish(token='wrong')[0],401)
         self.assertEqual(self.publish(sha256='0'*64)[0],400)

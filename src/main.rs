@@ -38,6 +38,29 @@ struct Release {
     notes: String,
     #[serde(default)]
     prerelease: bool,
+    /// Compilación de macOS (opcional): se adjunta después de publicar la de Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mac: Option<MacBuild>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct FileInfo { name: String, size: u64, sha256: String }
+
+/// `dmg` = instalable (descarga manual); `app` = `.app.tar.gz` que usa el auto-update.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct MacBuild {
+    /// arm64 | x64 | universal
+    arch: String,
+    #[serde(default)]
+    dmg: Option<FileInfo>,
+    #[serde(default)]
+    app: Option<FileInfo>,
+}
+
+impl MacBuild {
+    fn file(&self, kind: &str) -> Option<&FileInfo> {
+        match kind { "mac-dmg" => self.dmg.as_ref(), "mac-app" => self.app.as_ref(), _ => None }
+    }
 }
 
 struct AppState {
@@ -69,6 +92,19 @@ async fn read_release(path: &FsPath) -> Option<Release> {
         || path.parent()?.file_name()?.to_str()? != r.tag { return None; }
     let metadata = tokio::fs::symlink_metadata(path.with_file_name(&r.asset)).await.ok()?;
     if !metadata.is_file() || metadata.len() != r.size { return None; }
+    let mut r = r;
+    if let Some(mac) = r.mac.as_mut() {
+        let dir = path.parent()?;
+        for slot in [&mut mac.dmg, &mut mac.app] {
+            let ok = match slot.as_ref() {
+                Some(f) => safe_name(&f.name) && tokio::fs::symlink_metadata(dir.join(&f.name)).await
+                    .map(|m| m.is_file() && m.len() == f.size).unwrap_or(false),
+                None => true,
+            };
+            if !ok { *slot = None; }
+        }
+        if mac.dmg.is_none() && mac.app.is_none() { r.mac = None; }
+    }
     Some(r)
 }
 
@@ -120,7 +156,14 @@ async fn latest_json(AxumState(st): AxumState<Arc<AppState>>, _q: Query<ForceQue
 /// Manifiesto que consume el auto-update del escritorio: el mismo formato que
 /// devolvía `rs/update.rs` desde GitHub, pero con el asset ya servido por este host.
 fn manifest(st: &AppState, r: &Release) -> serde_json::Value {
-    serde_json::json!({
+    let mac = r.mac.as_ref().map(|m| {
+        let f = |kind: &str| m.file(kind).map(|f| serde_json::json!({
+            "name": f.name, "size": f.size, "sha256": f.sha256,
+            "url": format!("{}/update/download/{}/{}", host(st), r.tag, kind),
+        }));
+        serde_json::json!({"arch": m.arch, "dmg": f("mac-dmg"), "app": f("mac-app")})
+    });
+    let mut out = serde_json::json!({
         "tag": r.tag,
         "name": r.name,
         "notes": r.notes,
@@ -133,7 +176,9 @@ fn manifest(st: &AppState, r: &Release) -> serde_json::Value {
         },
         "repo": "bzsite",
         "source": "https://bzharness.javierbenzo.com",
-    })
+    });
+    if let Some(m) = mac { out["mac"] = m; }
+    out
 }
 
 fn host(_st: &AppState) -> String {
@@ -142,11 +187,26 @@ fn host(_st: &AppState) -> String {
 }
 
 async fn download(AxumState(st): AxumState<Arc<AppState>>, Path(tag): Path<String>) -> Response {
+    download_kind(st, tag, "win".into()).await
+}
+
+async fn download_kind_route(AxumState(st): AxumState<Arc<AppState>>, Path((tag, kind)): Path<(String, String)>) -> Response {
+    download_kind(st, tag, kind).await
+}
+
+async fn download_kind(st: Arc<AppState>, tag: String, kind: String) -> Response {
     let r = match find_tag(&st, &tag).await {
         Some(r) => r,
         None => return (StatusCode::NOT_FOUND, "release no encontrado").into_response(),
     };
-    let path = st.dir.join(&tag).join(&r.asset);
+    let (fname, fsize) = match kind.as_str() {
+        "win" => (r.asset.clone(), r.size),
+        k => match r.mac.as_ref().and_then(|m| m.file(k)) {
+            Some(f) => (f.name.clone(), f.size),
+            None => return (StatusCode::NOT_FOUND, "descarga no disponible para esa plataforma").into_response(),
+        },
+    };
+    let path = st.dir.join(&tag).join(&fname);
     let file = match tokio::fs::File::open(&path).await {
         Ok(b) => b,
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "asset no disponible").into_response(),
@@ -154,8 +214,8 @@ async fn download(AxumState(st): AxumState<Arc<AppState>>, Path(tag): Path<Strin
     let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
     Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::CONTENT_LENGTH, r.size.to_string())
-        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", r.asset))
+        .header(header::CONTENT_LENGTH, fsize.to_string())
+        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", fname))
         .header(header::CACHE_CONTROL, "public, max-age=3600")
         .body(body)
         .unwrap()
@@ -195,16 +255,25 @@ const SITE_CSS: &str = include_str!("site.css");
 const PAGE_HTML: &str = include_str!("landing.html");
 const BRAND_LOGO: &str = r#"<img class="brand-logo" src="/assets/icon.png?v=1" alt="" width="28" height="28">"#;
 
+/// Botón de descarga del instalable de macOS (.dmg), si el release lo trae.
+fn mac_button(r: &Release) -> String {
+    match r.mac.as_ref().and_then(|m| m.dmg.as_ref().map(|d| (m, d))) {
+        Some((m, d)) => format!(r#"<a class="button" href="/update/download/{tag}/mac-dmg" download>{icon} Descargar para macOS ({arch}, {size})</a>"#,
+            tag = esc(&r.tag), icon = DOWNLOAD_ICON, arch = esc(&m.arch), size = size_label(d.size)),
+        None => String::new(),
+    }
+}
+
 fn release_html(r: &Release) -> String {
     let status = if r.prerelease { "VERSIÓN PRELIMINAR" } else { "VERSIÓN ESTABLE" };
     let hash = if r.sha256.is_empty() { "No disponible".to_string() } else { esc(&r.sha256) };
     format!(r##"<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#0b1011"><link rel="icon" type="image/png" href="/assets/icon.png?v=1"><title>{name} · bzHarness</title><style>{css}</style></head>
 <body><header class="site-header"><div class="shell nav"><a class="brand footer-brand" href="/" aria-label="bzHarness, inicio">{logo}bz<span class="brand-harness">Harness</span></a><a class="nav-action" href="/#releases">← Todas las versiones</a></div></header>
 <main class="shell release-layout"><p class="eyebrow"><span>RELEASE</span> / {status}</p><h1>{name}</h1><p class="release-meta">{date} · commit <code>{commit}</code></p>
-<section class="latest-release"><div class="release-top"><span class="status"><span class="signal"></span> {status}</span><span>WINDOWS X64</span></div><h3>{tag}</h3><p class="release-meta">{asset} · {size}</p><div class="release-actions"><a class="button" href="/update/download/{tag}" download>{icon} Descargar ejecutable</a></div><p class="hash">SHA-256: <code>{hash}</code></p></section>
+<section class="latest-release"><div class="release-top"><span class="status"><span class="signal"></span> {status}</span><span>WINDOWS X64{mac_label}</span></div><h3>{tag}</h3><p class="release-meta">{asset} · {size}</p><div class="release-actions"><a class="button" href="/update/download/{tag}" download>{icon} Descargar para Windows</a>{mac_btn}</div><p class="hash">SHA-256: <code>{hash}</code></p></section>
 <h2>Notas de la versión</h2><pre>{notes}</pre></main><footer class="shell footer"><div><a class="brand footer-brand" href="/" aria-label="bzHarness, inicio">{logo}bz<span class="brand-harness">Harness</span></a><p>La potencia de lo simple.</p></div><p>Un proyecto de Benzo</p></footer></body></html>"##,
         css=SITE_CSS, logo=BRAND_LOGO, name=esc(&r.name), tag=esc(&r.tag), date=esc(&date_label(&r.published_at)), status=status,
-        commit=esc(&r.commit), asset=esc(&r.asset), size=size_label(r.size), hash=hash, icon=DOWNLOAD_ICON, notes=esc(&r.notes))
+        commit=esc(&r.commit), asset=esc(&r.asset), size=size_label(r.size), hash=hash, icon=DOWNLOAD_ICON, notes=esc(&r.notes), mac_btn=mac_button(r), mac_label=if r.mac.is_some() { " · MACOS" } else { "" })
 }
 
 async fn index(AxumState(st): AxumState<Arc<AppState>>) -> impl IntoResponse {
@@ -224,9 +293,9 @@ async fn index(AxumState(st): AxumState<Arc<AppState>>) -> impl IntoResponse {
     }
     let (primary, meta, current) = match latest {
         Some(r) => (
-            format!(r#"<a class="button" href="/update/download/{tag}" download>{icon} Descargar para Windows</a>"#, tag=esc(&r.tag), icon=DOWNLOAD_ICON),
-            format!("{} · Windows x64 · {}", esc(version_label(&r.tag)), size_label(r.size)),
-            format!(r#"<section class="latest-release" aria-label="Última versión estable"><div class="release-top"><span class="status"><span class="signal"></span> ÚLTIMA ESTABLE</span><span>{date}</span></div><h3>{version}</h3><p class="release-meta">{tag} · Windows x64 · {size}</p><div class="release-actions"><a class="button" href="/update/download/{tag}" download>{icon} Descargar ejecutable</a><a class="text-link" href="/update/{tag}">Notas de versión <span aria-hidden="true">→</span></a></div></section>"#, version=esc(version_label(&r.tag)), tag=esc(&r.tag), date=esc(&date_label(&r.published_at)), size=size_label(r.size), icon=DOWNLOAD_ICON)
+            format!(r#"<a class="button" href="/update/download/{tag}" download>{icon} Descargar para Windows</a>{mac}"#, tag=esc(&r.tag), icon=DOWNLOAD_ICON, mac=mac_button(r)),
+            format!("{} · Windows x64{} · {}", esc(version_label(&r.tag)), if r.mac.is_some() { " · macOS" } else { "" }, size_label(r.size)),
+            format!(r#"<section class="latest-release" aria-label="Última versión estable"><div class="release-top"><span class="status"><span class="signal"></span> ÚLTIMA ESTABLE</span><span>{date}</span></div><h3>{version}</h3><p class="release-meta">{tag} · Windows x64{maclbl} · {size}</p><div class="release-actions"><a class="button" href="/update/download/{tag}" download>{icon} Descargar para Windows</a>{mac}<a class="text-link" href="/update/{tag}">Notas de versión <span aria-hidden="true">→</span></a></div></section>"#, mac=mac_button(r), version=esc(version_label(&r.tag)), tag=esc(&r.tag), date=esc(&date_label(&r.published_at)), size=size_label(r.size), icon=DOWNLOAD_ICON, maclbl=if r.mac.is_some() { " · macOS" } else { "" })
         ),
         None => (
             r##"<a class="button" href="#releases">Ver versiones disponibles</a>"##.to_string(),
@@ -269,6 +338,7 @@ fn app(st: Arc<AppState>) -> Router {
         .route("/update/latest.json", get(latest_json))
         .route("/update/{tag}", get(release_page))
         .route("/update/download/{tag}", get(download))
+        .route("/update/download/{tag}/{kind}", get(download_kind_route))
         .route("/health", get(health))
         .merge(admin::routes(st.admin.max_upload))
         .with_state(st)
