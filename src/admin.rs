@@ -194,7 +194,7 @@ pub fn routes(max_upload: usize) -> Router<Arc<AppState>> {
 fn html(body: String) -> Response {
     let page = format!(
         r#"<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Administración · bzHarness</title><style>
-    *{{box-sizing:border-box}}body{{background:#07090a;color:#edf3ef;font:16px system-ui;max-width:900px;margin:32px auto;padding:0 20px}}a{{color:#7fd0c2}}input,textarea,button{{font:inherit;padding:10px;border:1px solid #293d39;border-radius:8px;background:#111b1a;color:#edf3ef}}input:not([type=checkbox]),textarea{{width:100%;margin:5px 0 15px}}button{{background:#1d6f62;cursor:pointer}}section{{padding:22px;border:1px solid #293d39;border-radius:16px;margin:18px 0}}small{{color:#9baba7;overflow-wrap:anywhere}}progress{{width:100%}}pre{{white-space:pre-wrap}}label{{display:block}} .row{{display:flex;gap:12px;flex-wrap:wrap}}.row>label{{flex:1;min-width:145px}}
+    *{{box-sizing:border-box}}body{{background:#07090a;color:#edf3ef;font:16px system-ui;max-width:900px;margin:32px auto;padding:0 20px 96px}}a{{color:#7fd0c2}}input,textarea,button{{font:inherit;padding:10px;border:1px solid #293d39;border-radius:8px;background:#111b1a;color:#edf3ef}}input:not([type=checkbox]),textarea{{width:100%;margin:5px 0 15px}}button{{background:#1d6f62;cursor:pointer}}section{{padding:22px;border:1px solid #293d39;border-radius:16px;margin:18px 0}}small{{color:#9baba7;overflow-wrap:anywhere}}progress{{width:100%}}pre{{white-space:pre-wrap}}label{{display:block}} .row{{display:flex;gap:12px;flex-wrap:wrap}}.row>label{{flex:1;min-width:145px}}h2{{scroll-margin-top:24px}}
     </style><main><a href="/">← Web pública</a><h1>Administración de bzHarness</h1>{body}</main></html>"#
     );
     ([(header::CACHE_CONTROL, "no-store"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
@@ -241,7 +241,7 @@ async fn panel(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
         Some(m) if !m.version.trim().is_empty() => esc(&m.version),
         _ => "—".to_string(),
     };
-    let mini_section = format!(r#"<h2>bzHarness Mini · para terminal</h2>
+    let mini_section = format!(r#"<h2 id="mini-section">bzHarness Mini · para terminal</h2>
     <section><p><small>Ficheros alojados en la web (sin auto-update). Versión actual: {ver}.</small></p>
     <form id="mini" enctype="multipart/form-data">
     <label>Versión (opcional)<input name="version" placeholder="0.1.2" maxlength="70"></label>
@@ -266,6 +266,8 @@ async fn panel(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
     document.querySelectorAll('form.notes').forEach(f=>f.onsubmit=async e=>{{e.preventDefault();let r=await fetch('/admin/releases/'+encodeURIComponent(f.dataset.tag)+'/notes',{{method:'POST',headers:{{'X-CSRF-Token':csrf}},body:new URLSearchParams(new FormData(f))}});if(r.ok)location.reload();else alert(await r.text());}});
     document.querySelectorAll('form.files').forEach(f=>f.onsubmit=async e=>{{e.preventDefault();const fd=new FormData(f);const has=[...fd.entries()].some(([k,v])=>k!=='mac_arch'&&v instanceof File&&v.size>0);if(!has)return alert('Indica al menos un archivo');if(!confirm('¿Sustituir los archivos de esta release?'))return;let r=await fetch('/admin/releases/'+encodeURIComponent(f.dataset.tag)+'/files',{{method:'POST',headers:{{'X-CSRF-Token':csrf}},body:fd}});if(r.ok)location.reload();else alert(await r.text());}});
     document.querySelector('#mini').onsubmit=async e=>{{e.preventDefault();const fd=new FormData(e.target);const has=[...fd.entries()].some(([k,v])=>k!=='version'&&v instanceof File&&v.size>0);if(!has)return alert('Indica al menos un archivo');if(!confirm('¿Publicar / cambiar los ficheros de Mini?'))return;let r=await fetch('/admin/mini',{{method:'POST',headers:{{'X-CSRF-Token':csrf}},body:fd}});if(r.ok)location.reload();else alert(await r.text());}};
+    // Enlace directo a la sección Mini (está al final de una página larga).
+    const miniLink=document.createElement('a');miniLink.href='#mini-section';miniLink.textContent='Ir a bzHarness Mini ↓';miniLink.style.cssText='display:inline-block;margin:0 0 8px 14px';document.querySelector('#logout').after(miniLink);
     </script>"#
     );
     html(format!("{form}<h2>Versiones publicadas</h2>{list}{mini_section}{script}"))
