@@ -219,6 +219,41 @@ class Smoke(unittest.TestCase):
         self.assertEqual(self.req('GET','/update/download/'+m['tag']+'/linux')[2],deb)
         # persiste tras reinicio
         self.stop();self.start();self.assertIn('linux',self.latest())
+    def test_replace_files_panel(self):
+        def mp(fields,files):
+            b=uuid.uuid4().hex;parts=[]
+            for k,v in fields.items(): parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+            for k,(n,d) in files.items(): parts.extend([f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{n}"\r\n\r\n'.encode(),d,b'\r\n'])
+            parts.append(f'--{b}--\r\n'.encode());return b''.join(parts),f'multipart/form-data; boundary={b}'
+        # sesión de panel + CSRF
+        form=urllib.parse.urlencode({'password':PASSWORD})
+        status,headers,_=self.req('POST','/admin/login',form,{'Content-Type':'application/x-www-form-urlencoded','Origin':self.base})
+        cookie=headers['set-cookie'].split(';')[0]
+        _,_,panel=self.req('GET','/admin',headers={'Cookie':cookie})
+        csrf=re.search(r'const csrf = "([a-f0-9]+)"',panel.decode()).group(1)
+        H={'Cookie':cookie,'X-CSRF-Token':csrf,'Origin':self.base}
+        self.assertEqual(self.publish(version='0.6.0',commit='abcdef7')[0],201)
+        tag='v0.6.0-abcdef7'
+        dmg1=b'D'*100+b'koly'+b'\0'*508
+        dmg2=b'X'*100+b'koly'+b'\0'*508
+        # sin sesión: 401
+        body,ct=mp({'mac_arch':'arm64'},{'asset_mac_dmg':('one.dmg',dmg1)})
+        self.assertEqual(self.req('POST',f'/admin/releases/{tag}/files',body,{'Content-Type':ct})[0],401)
+        # añadir un dmg a una release que aún no tiene macOS
+        body,ct=mp({'mac_arch':'arm64'},{'asset_mac_dmg':('one.dmg',dmg1)})
+        st,_,out=self.req('POST',f'/admin/releases/{tag}/files',body,{**H,'Content-Type':ct});self.assertEqual(st,200,out)
+        m=json.loads(out);self.assertEqual(m['mac']['dmg']['sha256'],SHA(dmg1));self.assertEqual(m['mac']['arch'],'arm64')
+        # reemplazar por un dmg con otro hash (el modo adjuntar daría 409; este sí)
+        body,ct=mp({},{'asset_mac_dmg':('two.dmg',dmg2)})
+        st,_,out=self.req('POST',f'/admin/releases/{tag}/files',body,{**H,'Content-Type':ct});self.assertEqual(st,200,out)
+        m=json.loads(out);self.assertEqual(m['mac']['dmg']['sha256'],SHA(dmg2));self.assertEqual(m['mac']['dmg']['name'],'two.dmg')
+        self.assertEqual(self.req('GET',f'/update/download/{tag}/mac-dmg')[2],dmg2)
+        # el fichero antiguo se borra del disco
+        names=os.listdir(self.volume/tag)
+        self.assertIn('two.dmg',names);self.assertNotIn('one.dmg',names)
+        # sin archivo: 400
+        body,ct=mp({}, {})
+        self.assertEqual(self.req('POST',f'/admin/releases/{tag}/files',body,{**H,'Content-Type':ct})[0],400)
     def test_bad_uploads_not_visible(self):
         self.assertEqual(self.publish(token='wrong')[0],401)
         self.assertEqual(self.publish(sha256='0'*64)[0],400)

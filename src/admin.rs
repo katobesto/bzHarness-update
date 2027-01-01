@@ -184,6 +184,7 @@ pub fn routes(max_upload: usize) -> Router<Arc<AppState>> {
         .merge(
             Router::new()
                 .route("/admin/releases", post(panel_publish))
+                .route("/admin/releases/{tag}/files", post(replace_files))
                 .route("/api/admin/releases", post(api_publish))
                 .layer(DefaultBodyLimit::max(max_upload.saturating_add(256 * 1024))),
         )
@@ -220,7 +221,7 @@ async fn panel(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
         } else {
             "Estable"
         };
-        list.push_str(&format!(r#"<section><strong>{tag}</strong> · {status}<p><small>{date} · {size} bytes · SHA-256 {hash}</small></p><p><a href="/update/{tag}">Notas y descarga</a></p><details><summary>Editar título y notas</summary><form class="notes" data-tag="{tag}"><label>Título<input name="name" value="{name}" required maxlength="200"></label><label>Notas<textarea name="notes" rows="5" maxlength="65536">{notes}</textarea></label><button>Guardar notas</button></form></details></section>"#,
+        list.push_str(&format!(r#"<section><strong>{tag}</strong> · {status}<p><small>{date} · {size} bytes · SHA-256 {hash}</small></p><p><a href="/update/{tag}">Notas y descarga</a></p><details><summary>Editar título y notas</summary><form class="notes" data-tag="{tag}"><label>Título<input name="name" value="{name}" required maxlength="200"></label><label>Notas<textarea name="notes" rows="5" maxlength="65536">{notes}</textarea></label><button>Guardar notas</button></form><details><summary>Cambiar archivos</summary><form class="files" data-tag="{tag}" enctype="multipart/form-data"><label>Ejecutable Windows x64 (.exe, sustituye el actual)<input name="asset" type="file" accept=".exe"></label><div class="row"><label>macOS instalable (.dmg)<input name="asset_mac_dmg" type="file" accept=".dmg"></label><label>macOS actualización (.app.tar.gz)<input name="asset_mac_app" type="file" accept=".gz,.tgz"></label><label>Arquitectura macOS<select name="mac_arch"><option value="">(mantener)</option><option>universal</option><option>arm64</option><option>x64</option></select></label></div><label>Linux (.AppImage, .deb, .tar.gz o binario)<input name="asset_linux" type="file"></label><p><button>Cambiar archivos</button></p></form></details></section>"#,
             tag=esc(&r.tag), status=status, date=esc(&r.published_at), size=r.size, hash=esc(&r.sha256), name=esc(&r.name), notes=esc(&r.notes)));
     }
     let form = r#"<button type="button" id="logout">Cerrar sesión</button>
@@ -248,6 +249,7 @@ async fn panel(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
       x.send(new FormData(form));}});
     document.querySelector('#logout').onclick=async()=>{{await fetch('/admin/logout',{{method:'POST',headers:{{'X-CSRF-Token':csrf}}}});location.reload();}};
     document.querySelectorAll('form.notes').forEach(f=>f.onsubmit=async e=>{{e.preventDefault();let r=await fetch('/admin/releases/'+encodeURIComponent(f.dataset.tag)+'/notes',{{method:'POST',headers:{{'X-CSRF-Token':csrf}},body:new URLSearchParams(new FormData(f))}});if(r.ok)location.reload();else alert(await r.text());}});
+    document.querySelectorAll('form.files').forEach(f=>f.onsubmit=async e=>{{e.preventDefault();const fd=new FormData(f);const has=[...fd.entries()].some(([k,v])=>k!=='mac_arch'&&v instanceof File&&v.size>0);if(!has)return alert('Indica al menos un archivo');if(!confirm('¿Sustituir los archivos de esta release?'))return;let r=await fetch('/admin/releases/'+encodeURIComponent(f.dataset.tag)+'/files',{{method:'POST',headers:{{'X-CSRF-Token':csrf}},body:fd}});if(r.ok)location.reload();else alert(await r.text());}});
     </script>"#
     );
     html(format!("{form}<h2>Versiones publicadas</h2>{list}{script}"))
@@ -467,7 +469,17 @@ async fn check_ar(file: &FsPath) -> Result<()> {
 
 struct Upload { key: String, name: String, size: u64, sha256: String, path: std::path::PathBuf }
 
-async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> Result<Response> {
+fn take_upload(uploads: &mut Vec<Upload>, key: &str) -> Option<Upload> {
+    uploads.iter().position(|u| u.key == key).map(|i| uploads.remove(i))
+}
+
+/// Lee el multipart (campos de texto + archivos ya validados) en un directorio
+/// temporal. El `TempDir` devuelto debe vivir tanto como los `Upload`, porque sus
+/// ficheros payload se renombrian después a la carpeta final de la release.
+async fn read_multipart(
+    st: Arc<AppState>,
+    mut body: Multipart,
+) -> Result<(HashMap<String, String>, Vec<Upload>, tempfile::TempDir)> {
     tokio::fs::create_dir_all(&st.dir).await.map_err(storage)?;
     // TempDir limpia tras desconexión/error; el prefijo oculto no se lista.
     let temp = tempfile::Builder::new()
@@ -547,7 +559,12 @@ async fn receive(st: Arc<AppState>, mut body: Multipart, via: &'static str) -> R
             );
         }
     }
-    let take = |uploads: &mut Vec<Upload>, key: &str| uploads.iter().position(|u| u.key == key).map(|i| uploads.remove(i));
+    Ok((fields, uploads, temp))
+}
+
+async fn receive(st: Arc<AppState>, body: Multipart, via: &'static str) -> Result<Response> {
+    let (mut fields, mut uploads, temp) = read_multipart(st.clone(), body).await?;
+    let take = take_upload;
     let win = take(&mut uploads, "asset");
     let mac_dmg = take(&mut uploads, "asset_mac_dmg");
     let mac_app = take(&mut uploads, "asset_mac_app");
@@ -742,5 +759,105 @@ async fn edit_notes(
     tokio::fs::rename(temp.path(), dir.join("release.json"))
         .await
         .map_err(storage)?;
+    Ok(Json(manifest(&st, &r)).into_response())
+}
+
+/// Sustituye o añade archivos de una release ya publicada (Windows, macOS o
+/// Linux). A diferencia del modo «adjuntar», permite reemplazar un slot ya
+/// ocupado por otro hash: es la vía para corregir un binario publicado.
+async fn replace_files(
+    State(st): State<Arc<AppState>>,
+    Path(tag): Path<String>,
+    headers: HeaderMap,
+    body: Multipart,
+) -> Result<Response> {
+    st.admin.panel_auth(&headers)?;
+    let (fields, mut uploads, _temp) = read_multipart(st.clone(), body).await?;
+    let mac_arch = fields.get("mac_arch").cloned().unwrap_or_default();
+    if !mac_arch.is_empty() && !matches!(mac_arch.as_str(), "arm64" | "x64" | "universal") {
+        return Err(bad("mac_arch inválido (arm64, x64 o universal)"));
+    }
+    let win = take_upload(&mut uploads, "asset");
+    let mac_dmg = take_upload(&mut uploads, "asset_mac_dmg");
+    let mac_app = take_upload(&mut uploads, "asset_mac_app");
+    let linux = take_upload(&mut uploads, "asset_linux");
+    if win.is_none() && mac_dmg.is_none() && mac_app.is_none() && linux.is_none() {
+        return Err(bad("No se ha indicado ningún archivo"));
+    }
+    let _lock = st.publish_lock.lock().await;
+    let dir = st.dir.join(&tag);
+    let mut r = find_tag(&st, &tag)
+        .await
+        .ok_or((StatusCode::NOT_FOUND, "Release no encontrado"))?;
+    // Windows: el asset principal cambia de nombre, tamaño y hash.
+    if let Some(u) = &win {
+        let old = std::mem::take(&mut r.asset);
+        tokio::fs::rename(&u.path, dir.join(&u.name)).await.map_err(storage)?;
+        if old != u.name {
+            let _ = tokio::fs::remove_file(dir.join(&old)).await;
+        }
+        r.asset = u.name.clone();
+        r.size = u.size;
+        r.sha256 = u.sha256.clone();
+    }
+    // macOS: se reemplazan solo los slots aportados; el resto se conserva.
+    if mac_dmg.is_some() || mac_app.is_some() {
+        let prev = r.mac.take();
+        let old_dmg = prev.as_ref().and_then(|m| m.dmg.as_ref()).map(|f| f.name.clone());
+        let old_app = prev.as_ref().and_then(|m| m.app.as_ref()).map(|f| f.name.clone());
+        let arch = if mac_arch.is_empty() {
+            prev.as_ref().map(|m| m.arch.clone()).unwrap_or_else(|| "universal".into())
+        } else {
+            mac_arch.clone()
+        };
+        let mut mac = crate::MacBuild { arch, dmg: None, app: None };
+        if let Some(old) = &prev {
+            if mac_dmg.is_none() {
+                mac.dmg = old.dmg.clone();
+            }
+            if mac_app.is_none() {
+                mac.app = old.app.clone();
+            }
+        }
+        if let Some(u) = &mac_dmg {
+            tokio::fs::rename(&u.path, dir.join(&u.name)).await.map_err(storage)?;
+            if let Some(o) = old_dmg {
+                if o != u.name {
+                    let _ = tokio::fs::remove_file(dir.join(&o)).await;
+                }
+            }
+            mac.dmg = Some(crate::FileInfo { name: u.name.clone(), size: u.size, sha256: u.sha256.clone() });
+        }
+        if let Some(u) = &mac_app {
+            tokio::fs::rename(&u.path, dir.join(&u.name)).await.map_err(storage)?;
+            if let Some(o) = old_app {
+                if o != u.name {
+                    let _ = tokio::fs::remove_file(dir.join(&o)).await;
+                }
+            }
+            mac.app = Some(crate::FileInfo { name: u.name.clone(), size: u.size, sha256: u.sha256.clone() });
+        }
+        r.mac = Some(mac);
+    }
+    // Linux: un solo fichero, se sustituye el anterior si lo había.
+    if let Some(u) = &linux {
+        let old = r.linux.as_ref().map(|f| f.name.clone());
+        tokio::fs::rename(&u.path, dir.join(&u.name)).await.map_err(storage)?;
+        if let Some(o) = old {
+            if o != u.name {
+                let _ = tokio::fs::remove_file(dir.join(&o)).await;
+            }
+        }
+        r.linux = Some(crate::FileInfo { name: u.name.clone(), size: u.size, sha256: u.sha256.clone() });
+    }
+    let tmp = tempfile::NamedTempFile::new_in(&dir).map_err(storage)?;
+    let mut file = tokio::fs::File::create(tmp.path()).await.map_err(storage)?;
+    file.write_all(&serde_json::to_vec_pretty(&r).map_err(storage)?).await.map_err(storage)?;
+    file.sync_all().await.map_err(storage)?;
+    drop(file);
+    tokio::fs::rename(tmp.path(), dir.join("release.json"))
+        .await
+        .map_err(storage)?;
+    println!("archivos reemplazados via=panel tag={}", r.tag);
     Ok(Json(manifest(&st, &r)).into_response())
 }
