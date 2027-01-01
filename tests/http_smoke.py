@@ -96,11 +96,11 @@ class Smoke(unittest.TestCase):
         self.assertEqual(set(m),{'tag','name','notes','publishedAt','asset','repo','source'})
         self.assertEqual(self.req('GET','/update/download/'+self.legacy)[2],self.old)
         page=self.req('GET','/')[2]
-        self.assertIn(b'Tu modelo,',page)
+        self.assertIn(b'Ligero.',page)
         self.assertIn(b'/update/download/'+self.legacy.encode(),page)
         self.assertIn(b'/update/'+self.legacy.encode(),page)
         self.assertNotIn(b'<!--PRIMARY_ACTION-->',page)
-        self.assertIn(b'La potencia',page)
+        self.assertIn(b'Ligero, local',page)
         self.assertIn(self.legacy.encode(),self.req('GET','/')[2])
         self.assertIn(b'legacy',self.req('GET','/update/'+self.legacy)[2])
         self.assertEqual(self.req('GET','/assets/hero.png')[0],200)
