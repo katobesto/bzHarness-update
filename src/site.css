@@ -46,6 +46,8 @@ p { color: var(--soft) }
 .text-link { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--soft); font-weight: 600 }
 .text-link span { color: var(--mint) }
 .build-meta { margin-top: 15px; color: var(--muted); letter-spacing: .01em; line-height: 1.55 }
+.console-link { margin-top: 14px; font-size: 15px }
+.console-link a { color: var(--mint); font-weight: 650; text-decoration: underline; text-underline-offset: 4px }
 .hero-art { position: relative; width: calc(100% + 24px); margin-inline: -12px; aspect-ratio: 2.12; isolation: isolate; overflow: hidden; border-radius: 20px }
 .art-grid { position: absolute; inset: 3% 0 0; background: linear-gradient(90deg, #6ea48d21 1px, transparent 1px), linear-gradient(#6ea48d21 1px, transparent 1px); background-size: 52px 52px; transform: perspective(860px) rotateY(-7deg) rotateX(13deg); mask-image: radial-gradient(ellipse at 50% 50%, #000 16%, transparent 76%); opacity: .8; z-index: -2 }
 .art-halo { position: absolute; inset: 0; z-index: -3; background: radial-gradient(ellipse at 56% 45%, #2d5146 0, #142721 35%, transparent 76%) }

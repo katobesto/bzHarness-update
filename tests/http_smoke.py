@@ -109,6 +109,15 @@ class Smoke(unittest.TestCase):
         self.assertTrue(actual[2].startswith(b'\x89PNG'))
         self.assertIn(b'/assets/browser-live.png',page)
         self.assertEqual(self.req('GET','/update/download/%2e%2e')[0],404)
+    def test_mini_page(self):
+        status,headers,page=self.req('GET','/mini')
+        self.assertEqual(status,200)
+        self.assertIn('text/html',headers['content-type'])
+        self.assertNotIn(b'/* SITE_CSS */',page)
+        self.assertNotIn(b'/update/download/',page)
+        self.assertIn(b'/assets/mini-tui.png',page)
+        self.assertEqual(self.req('GET','/assets/mini-tui.png')[0],200)
+        self.assertIn('¿Prefieres consola? <a href="/mini">'.encode(),self.req('GET','/')[2])
     def test_publish_api_and_restart(self):
         self.assertEqual(self.publish(prerelease='true')[0],201)
         self.assertEqual(self.latest()['tag'],self.legacy)

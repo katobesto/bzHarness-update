@@ -3,6 +3,7 @@
 //! sincronizados con el repo público `katobesto/bzHarness-release` (ver sync.rs).
 //!
 //!   GET /                      → página de producto (descarga del último release)
+//!   GET /mini                  → página de bzHarness Mini (terminal)
 //!   GET /update/latest.json    → manifiesto del release más reciente (JSON, sin caché tras publicar)
 //!   GET /update/<tag>          → página de un release concreto
 //!   GET /update/download/<tag> → el .exe del release (streaming desde disco)
@@ -253,6 +254,7 @@ fn date_label(date: &str) -> String {
 const DOWNLOAD_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 const SITE_CSS: &str = include_str!("site.css");
 const PAGE_HTML: &str = include_str!("landing.html");
+const MINI_HTML: &str = include_str!("mini.html");
 const BRAND_LOGO: &str = r#"<img class="brand-logo" src="/assets/icon.png?v=1" alt="" width="28" height="28">"#;
 
 /// Botón de descarga del instalable de macOS (.dmg), si el release lo trae.
@@ -311,6 +313,12 @@ async fn index(AxumState(st): AxumState<Arc<AppState>>) -> impl IntoResponse {
     ([(header::CACHE_CONTROL, "no-store")], Html(html)).into_response()
 }
 
+/// Página de bzHarness Mini (la versión de terminal). Informativa: no lee el
+/// volumen ni interviene en el auto-update de la app de escritorio.
+async fn mini_page() -> impl IntoResponse {
+    Html(MINI_HTML.replace("/* SITE_CSS */", SITE_CSS))
+}
+
 async fn health() -> impl IntoResponse { Json(serde_json::json!({"ok": true})) }
 
 /// Sirve un archivo estático de la carpeta `web/` (capturas de la página de producto).
@@ -334,6 +342,7 @@ async fn asset_file(Path(name): Path<String>) -> impl IntoResponse {
 fn app(st: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/mini", get(mini_page))
         .route("/assets/{file}", get(asset_file))
         .route("/update/latest.json", get(latest_json))
         .route("/update/{tag}", get(release_page))
