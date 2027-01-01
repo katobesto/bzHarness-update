@@ -6,7 +6,7 @@ Servidor Rust (Axum). La web pública y el auto-update utilizan el mismo volumen
 |---|---|
 | `GET /` | Página del producto, descarga estable y listado de releases. |
 | `GET /mini` | Página de bzHarness Mini (terminal). |
-| `GET /mini/download/windows`, `/linux`, `/macos`, `/macos-arm64`, `/macos-x64` | Ejecutables de Mini, servidos desde la carpeta `mini/` de la imagen; independientes del auto-update. |
+| `GET /mini/download/windows`, `/linux`, `/macos`, `/macos-arm64` | Ejecutables de Mini, servidos desde el volumen (`releases/mini/`) y gestionados desde el panel; independientes del auto-update. |
 | `GET /update/latest.json` | Manifiesto de la última release estable; no se anuncia una prerelease. |
 | `GET /update/<tag>` | Página con notas, hash y descarga. |
 | `GET /update/download/<tag>` | Descarga en streaming desde disco. |
@@ -63,13 +63,21 @@ La portada (`/`) y la página de cada release muestran **solo la última versió
 
 ## bzHarness Mini
 
-Los ejecutables están en `mini/` y viajan en la imagen, fuera del volumen de releases. Para publicar otra versión:
+Los ficheros de Mini ya no van incrustados en la imagen: viven en el volumen (`releases/mini/`) y se gestionan desde el panel de administración (`/admin`, grupo «bzHarness Mini»). En el primer arranque tras el despliegue se siembran automáticamente en el volumen los ficheros que viajan en la imagen (carpeta `mini/`), para que la web no quede vacía.
 
-1. Compila en el repo de Mini con `node scripts/build-win.js`, `node scripts/build-linux.js --target x64` y `node scripts/build-mac.js --no-token --target all` (siempre sin token).
-2. Crea los `.dmg` de macOS a partir de `dist/bz-harness-macos-arm64` y `dist/bz-harness-macos-x64`: copia el binario como `bzharness-mini` (con `chmod 755` y firma ad-hoc con `codesign --force --sign -`), añade un `LEEME.txt` con las instrucciones de instalación y créalo con `hdiutil create -volname "bzHarness Mini" -srcfolder <carpeta> -ov -format UDZO <salida>.dmg`. Verifica con `hdiutil verify`.
-3. Sustituye los archivos y `SHA256SUMS` en `mini/`, actualiza los nombres en `MINI_FILES` (`src/main.rs`) y los hashes en `src/mini.html`, y redespliega.
+El grupo Mini tiene solo tres ficheros (no hay auto-update; el cliente Mini no comprueba versiones):
 
-macOS se publica en dos arquitecturas (`/mini/download/macos` es Apple Silicon, `/mini/download/macos-x64` es Intel) porque un binario de `pkg` no se puede fusionar en universal: `lipo` le rompe el payload embebido y el ejecutable deja de arrancar.
+- **Windows**: `.zip`.
+- **Linux**: `.tar.gz`, `.deb` o binario.
+- **macOS**: instalable `.dmg` (solo Apple Silicon; sin selector de arquitectura y sin `.app.tar.gz`).
+
+Para publicar una versión nueva:
+
+1. Compila en el repo de Mini con `node scripts/build-win.js`, `node scripts/build-linux.js --target x64` y `node scripts/build-mac.js --no-token --target arm64` (siempre sin token).
+2. Crea el `.dmg` de macOS a partir de `dist/bz-harness-macos-arm64`: copia el binario como `bzharness-mini` (con `chmod 755` y firma ad-hoc con `codesign --force --sign -`), añade un `LEEME.txt` con las instrucciones de instalación y créalo con `hdiutil create -volname "bzHarness Mini" -srcfolder <carpeta> -ov -format UDZO <salida>.dmg`. Verifica con `hdiutil verify`.
+3. En el panel `/admin`, usa el formulario «Publicar / cambiar Mini» para subir los tres ficheros (y la versión). El servidor calcula SHA-256 y tamaño, valida el contenido y publica de forma atómica.
+
+Las rutas de descarga son `/mini/download/windows`, `/mini/download/linux` y `/mini/download/macos` (`/macos-arm64` es un alias de `macos`).
 
 ## Almacenamiento y recuperación
 

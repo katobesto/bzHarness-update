@@ -118,13 +118,12 @@ class Smoke(unittest.TestCase):
         self.assertNotIn(b'/* SITE_CSS */',page)
         self.assertNotIn(b'/update/download/',page)
         sums=dict(reversed(line.split()) for line in pathlib.Path('mini/SHA256SUMS').read_text().splitlines())
-        self.assertEqual(len(sums),4)
-        # La página enlaza las cuatro descargas visibles; «macos-arm64» existe
-        # además como nombre explícito del alias «macos», sin botón propio.
-        for platform in ('windows','linux','macos','macos-x64'):
+        # Mini se siembra desde la imagen al volumen: tres descargas (Windows,
+        # Linux y macOS Apple Silicon). Ya no se ofrece el dmg de Intel.
+        for platform in ('windows','linux','macos'):
             self.assertIn(f'/mini/download/{platform}'.encode(),page)
         served={}
-        for platform in ('windows','linux','macos','macos-arm64','macos-x64'):
+        for platform in ('windows','linux','macos','macos-arm64'):
             status,headers,data=self.req('GET','/mini/download/'+platform)
             self.assertEqual(status,200)
             name=headers['content-disposition'].split('"')[1]
@@ -134,7 +133,8 @@ class Smoke(unittest.TestCase):
         # «macos» es el alias de Apple Silicon: sirve el mismo dmg que «macos-arm64».
         self.assertEqual(served['macos'],'bzharness-mini-0.1.0-macos-arm64.dmg')
         self.assertEqual(served['macos'],served['macos-arm64'])
-        self.assertNotEqual(served['macos-x64'],served['macos-arm64'])
+        # Intel ya no se ofrece.
+        self.assertEqual(self.req('GET','/mini/download/macos-x64')[0],404)
         # Nombres que no son una plataforma: ni el nombre del fichero ni sinónimos.
         for bad in ('mac','darwin','osx','bzharness-mini-0.1.0-macos-arm64.dmg'):
             self.assertEqual(self.req('GET','/mini/download/'+bad)[0],404)
@@ -142,6 +142,46 @@ class Smoke(unittest.TestCase):
         self.assertIn(b'/assets/mini-tui.png',page)
         self.assertEqual(self.req('GET','/assets/mini-tui.png')[0],200)
         self.assertIn('¿Prefieres consola? <a href="/mini">'.encode(),self.req('GET','/')[2])
+    def test_mini_panel_upload(self):
+        form=urllib.parse.urlencode({'password':PASSWORD})
+        status,headers,_=self.req('POST','/admin/login',form,{'Content-Type':'application/x-www-form-urlencoded','Origin':self.base})
+        cookie=headers['set-cookie'].split(';')[0]
+        _,_,panel=self.req('GET','/admin',headers={'Cookie':cookie})
+        csrf=re.search(r'const csrf = "([a-f0-9]+)"',panel.decode()).group(1)
+        H={'Cookie':cookie,'X-CSRF-Token':csrf,'Origin':self.base}
+        # El panel muestra el grupo Mini y los dos grupos diferenciados.
+        self.assertIn(b'bzHarness Mini',panel)
+        self.assertIn(b'app de escritorio',panel)
+        def mp(fields,files):
+            b=uuid.uuid4().hex;parts=[]
+            for k,v in fields.items(): parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+            for k,(n,d) in files.items(): parts.extend([f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{n}"\r\n\r\n'.encode(),d,b'\r\n'])
+            parts.append(f'--{b}--\r\n'.encode());return b''.join(parts),f'multipart/form-data; boundary={b}'
+        zip1=b'PK\x03\x04'+b'\0'*100
+        tgz=b'\x1f\x8b'+b'\0'*100
+        dmg1=b'D'*100+b'koly'+b'\0'*508
+        # Sin sesión: 401
+        body,ct=mp({},{'asset_windows':('m.zip',zip1)})
+        self.assertEqual(self.req('POST','/admin/mini',body,{'Content-Type':ct})[0],401)
+        # Sube los tres ficheros con versión
+        body,ct=mp({'version':'9.9.9'},{'asset_windows':('m.zip',zip1),'asset_linux':('m.tar.gz',tgz),'asset_macos':('m.dmg',dmg1)})
+        st,_,out=self.req('POST','/admin/mini',body,{**H,'Content-Type':ct});self.assertEqual(st,200,out)
+        page=self.req('GET','/mini')[2]
+        self.assertIn(b'9.9.9',page)
+        self.assertEqual(self.req('GET','/mini/download/windows')[2],zip1)
+        self.assertEqual(self.req('GET','/mini/download/linux')[2],tgz)
+        self.assertEqual(self.req('GET','/mini/download/macos')[2],dmg1)
+        # Los ficheros sembrados quedan sustituidos en la página.
+        self.assertNotIn(b'bzharness-mini-0.1.0-macos-arm64.dmg',page)
+        # zip inválido: 400
+        body,ct=mp({},{'asset_windows':('m.zip',b'notazip')})
+        self.assertEqual(self.req('POST','/admin/mini',body,{**H,'Content-Type':ct})[0],400)
+        # dmg de macOS sustituye sólo ese slot; los demás se conservan.
+        dmg2=b'X'*100+b'koly'+b'\0'*508
+        body,ct=mp({},{'asset_macos':('m2.dmg',dmg2)})
+        st,_,out=self.req('POST','/admin/mini',body,{**H,'Content-Type':ct});self.assertEqual(st,200,out)
+        self.assertEqual(self.req('GET','/mini/download/macos')[2],dmg2)
+        self.assertEqual(self.req('GET','/mini/download/windows')[2],zip1)
     def test_publish_api_and_restart(self):
         self.assertEqual(self.publish(prerelease='true')[0],201)
         self.assertEqual(self.latest()['tag'],self.legacy)
@@ -264,7 +304,8 @@ class Smoke(unittest.TestCase):
         body,ct=multipart({'version':'0.2.0'},fixture_pe(), '../x.exe')
         self.assertEqual(self.req('POST','/api/admin/releases',body,{'Content-Type':ct,'Authorization':'Bearer '+TOKEN})[0],400)
         self.assertEqual(self.latest()['tag'],self.legacy)
-        self.assertEqual([x.name for x in self.volume.iterdir()],[self.legacy])
+        # El volumen solo puede contener la release legacy y el grupo «mini» (siembra).
+        self.assertEqual(sorted(x.name for x in self.volume.iterdir()),sorted([self.legacy,'mini']))
     def test_panel_csrf_and_notes(self):
         self.assertIn(b'Iniciar sesi',self.req('GET','/admin')[2])
         form=urllib.parse.urlencode({'password':PASSWORD})

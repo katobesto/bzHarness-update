@@ -26,6 +26,7 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{path::{Path as FsPath, PathBuf}, sync::Arc};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -67,6 +68,107 @@ impl MacBuild {
     fn file(&self, kind: &str) -> Option<&FileInfo> {
         match kind { "mac-dmg" => self.dmg.as_ref(), "mac-app" => self.app.as_ref(), _ => None }
     }
+}
+
+/// Grupo «bzHarness Mini»: un solo juego de ficheros alojado en la web (no hay
+/// auto-update; el cliente Mini no comprueba versiones). Vive en el volumen
+/// (`releases/mini/`), separado de los releases de la app de escritorio.
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+struct MiniRelease {
+    version: String,
+    published_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows: Option<FileInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linux: Option<FileInfo>,
+    /// Instalable de macOS (Apple Silicon). Sin selector de arquitectura.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    macos: Option<FileInfo>,
+}
+
+impl MiniRelease {
+    fn file(&self, platform: &str) -> Option<&FileInfo> {
+        match platform {
+            "windows" => self.windows.as_ref(),
+            "linux" => self.linux.as_ref(),
+            // «macos» es el alias de Apple Silicon; se acepta «macos-arm64» por compatibilidad.
+            "macos" | "macos-arm64" => self.macos.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+fn mini_dir(st: &AppState) -> PathBuf {
+    st.dir.join("mini")
+}
+
+/// Lee el manifest de Mini del volumen. Descarta los slots cuyo fichero ya no
+/// existe o cambió de tamaño, igual que hace read_release con los releases.
+async fn read_mini(st: &AppState) -> Option<MiniRelease> {
+    let dir = mini_dir(st);
+    let data = tokio::fs::read_to_string(dir.join("mini.json")).await.ok()?;
+    let mut r: MiniRelease = serde_json::from_str(&data).ok()?;
+    for slot in [&mut r.windows, &mut r.linux, &mut r.macos] {
+        let ok = match slot.as_ref() {
+            Some(f) => safe_name(&f.name) && tokio::fs::symlink_metadata(dir.join(&f.name)).await
+                .map(|m| m.is_file() && m.len() == f.size).unwrap_or(false),
+            None => true,
+        };
+        if !ok { *slot = None; }
+    }
+    Some(r)
+}
+
+/// Extrae la versión de un nombre tipo `bzharness-mini-0.1.1-windows-x64.zip`.
+fn extract_version(name: &str) -> String {
+    let mut it = name.split('-');
+    it.next();
+    it.next();
+    it.next().unwrap_or("0.0.0").to_string()
+}
+
+/// Si el volumen aún no tiene Mini, siembra los ficheros que viajan en la imagen
+/// (carpeta `mini/`) copiándolos al volumen, para que la web no quede vacía tras
+/// el primer despliegue. A partir de ahí el panel gestiona el volumen.
+async fn seed_mini(st: &AppState) {
+    let dir = mini_dir(st);
+    if tokio::fs::symlink_metadata(dir.join("mini.json")).await.is_ok() { return; }
+    let img = web_dir().join("mini");
+    let mut entries = match tokio::fs::read_dir(&img).await { Ok(e) => e, Err(_) => return };
+    let mut r = MiniRelease::default();
+    let mut version = String::new();
+    let mut copied_any = false;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let lower = name.to_ascii_lowercase();
+        let platform = if lower.contains("windows") { Some("windows") }
+            else if lower.contains("linux") { Some("linux") }
+            // Solo Apple Silicon: se ignora cualquier dmg de Intel (x64).
+            else if lower.contains("macos") && !lower.contains("x64") { Some("macos") }
+            else { None };
+        let Some(platform) = platform else { continue };
+        let bytes = match tokio::fs::read(entry.path()).await { Ok(b) => b, Err(_) => continue };
+        if !copied_any {
+            if tokio::fs::create_dir_all(&dir).await.is_err() { return; }
+            copied_any = true;
+        }
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        if tokio::fs::write(dir.join(&name), &bytes).await.is_err() { continue; }
+        let fi = FileInfo { name: name.clone(), size: bytes.len() as u64, sha256: sha };
+        match platform {
+            "windows" => { r.windows = Some(fi); if version.is_empty() { version = extract_version(&name); } }
+            "linux" => r.linux = Some(fi),
+            _ => r.macos = Some(fi),
+        }
+    }
+    if !copied_any { return; }
+    r.version = if version.is_empty() { "0.0.0".into() } else { version };
+    r.published_at = chrono::Utc::now().to_rfc3339();
+    let tmp = match tempfile::NamedTempFile::new_in(&dir) { Ok(t) => t, Err(_) => return };
+    let data = match serde_json::to_vec_pretty(&r) { Ok(d) => d, Err(_) => return };
+    if tokio::fs::write(tmp.path(), &data).await.is_err() { return; }
+    let _ = tokio::fs::rename(tmp.path(), dir.join("mini.json")).await;
+    println!("mini sembrado desde la imagen version={}", r.version);
 }
 
 struct AppState {
@@ -343,46 +445,74 @@ async fn index(AxumState(st): AxumState<Arc<AppState>>) -> impl IntoResponse {
     ([(header::CACHE_CONTROL, "no-store")], Html(html)).into_response()
 }
 
-/// Página de bzHarness Mini (la versión de terminal). No lee el volumen ni
-/// interviene en el auto-update de la app de escritorio.
-async fn mini_page() -> impl IntoResponse {
-    Html(MINI_HTML.replace("/* SITE_CSS */", SITE_CSS))
-}
-
-/// Ejecutables de Mini. Van dentro de la imagen (carpeta `mini/` del repo), no en
-/// el volumen: así `/update/latest.json` nunca puede anunciarlos.
-///
-/// Clave = plataforma de la URL; valor = fichero servido. macOS trae dos
-/// arquitecturas porque un binario de pkg no se puede fusionar en universal
-/// (`lipo` le rompe el payload embebido y deja de arrancar): `macos` es el alias
-/// de Apple Silicon, el caso habitual, y `macos-x64` es para Mac con Intel.
-const MINI_FILES: &[(&str, &str)] = &[
-    ("windows", "bzharness-mini-0.1.1-windows-x64.zip"),
-    ("linux", "bzharness-mini-0.1.1-linux-x64.tar.gz"),
-    ("macos", "bzharness-mini-0.1.0-macos-arm64.dmg"),
-    ("macos-arm64", "bzharness-mini-0.1.0-macos-arm64.dmg"),
-    ("macos-x64", "bzharness-mini-0.1.0-macos-x64.dmg"),
-];
-
-fn mini_file(platform: &str) -> Option<&'static str> {
-    let wanted = platform.trim().to_ascii_lowercase();
-    MINI_FILES.iter().find(|(p, _)| *p == wanted).map(|(_, file)| *file)
-}
-
-async fn mini_download(Path(platform): Path<String>) -> Response {
-    let Some(name) = mini_file(&platform) else {
-        return (StatusCode::NOT_FOUND, "descarga no disponible para esa plataforma").into_response();
+/// Página de bzHarness Mini. Sirve los ficheros del volumen (grupo «mini»),
+/// gestionables desde el panel. No interviene en el auto-update de escritorio.
+async fn mini_page(AxumState(st): AxumState<Arc<AppState>>) -> impl IntoResponse {
+    let (version, actions, meta, hashes) = match read_mini(&st).await.as_ref() {
+        Some(m) => mini_sections(m),
+        None => (
+            "—".to_string(),
+            r#"<p class="release-meta">Todavía no hay ficheros de Mini publicados.</p>"#.to_string(),
+            String::new(),
+            String::new(),
+        ),
     };
-    let Ok(file) = tokio::fs::File::open(web_dir().join("mini").join(name)).await else {
+    let html = MINI_HTML
+        .replace("/* SITE_CSS */", SITE_CSS)
+        .replace("<!--MINI_VERSION-->", &version)
+        .replace("<!--MINI_ACTIONS-->", &actions)
+        .replace("<!--MINI_META-->", &meta)
+        .replace("<!--MINI_HASHES-->", &hashes);
+    ([(header::CACHE_CONTROL, "no-store")], Html(html))
+}
+
+/// Construye versión, botones, línea de detalles y hashes de la página de Mini.
+fn mini_sections(m: &MiniRelease) -> (String, String, String, String) {
+    let version = if m.version.trim().is_empty() { "—".to_string() } else { esc(&m.version) };
+    let mut actions = String::new();
+    let mut meta_parts: Vec<String> = Vec::new();
+    let mut hashes = String::new();
+    let add = |actions: &mut String, meta_parts: &mut Vec<String>, hashes: &mut String, href: &str, label: &str, f: &FileInfo, detail: &str| {
+        actions.push_str(&format!(r#"<a class="button" href="{href}" download>{icon} {label}</a>"#, icon = DOWNLOAD_ICON));
+        meta_parts.push(format!("{detail}, {} de {}", size_label(f.size), ext_of(&f.name)));
+        hashes.push_str(&format!("<p>{}<br><code>{}</code></p>", esc(&f.name), esc(&f.sha256)));
+    };
+    if let Some(f) = &m.windows { add(&mut actions, &mut meta_parts, &mut hashes, "/mini/download/windows", "Descargar para Windows", f, "Windows x64"); }
+    if let Some(f) = &m.linux { add(&mut actions, &mut meta_parts, &mut hashes, "/mini/download/linux", "Descargar para Linux", f, "Linux x64"); }
+    if let Some(f) = &m.macos { add(&mut actions, &mut meta_parts, &mut hashes, "/mini/download/macos", "Descargar para macOS", f, "macOS Apple Silicon"); }
+    let actions = if actions.is_empty() {
+        r#"<p class="release-meta">Todavía no hay ficheros de Mini publicados.</p>"#.to_string()
+    } else {
+        format!(r#"<div class="release-actions">{actions}</div>"#)
+    };
+    let meta = if meta_parts.is_empty() { String::new() } else { format!(r#"<p class="release-meta">{}</p>"#, esc(&meta_parts.join(" · "))) };
+    let hashes = if hashes.is_empty() { String::new() } else { format!(r#"<details class="hashes"><summary>Comprobar la descarga (SHA-256)</summary>{hashes}</details>"#) };
+    (version, actions, meta, hashes)
+}
+
+/// Extensión legible de un nombre de fichero (`.tar.gz` se mantiene unido).
+fn ext_of(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") { ".tar.gz".to_string() }
+    else { name.rsplit_once('.').map(|(_, e)| format!(".{e}")).unwrap_or_default() }
+}
+
+async fn mini_download(AxumState(st): AxumState<Arc<AppState>>, Path(platform): Path<String>) -> Response {
+    let platform = platform.trim().to_ascii_lowercase();
+    let Some(m) = read_mini(&st).await else {
         return (StatusCode::NOT_FOUND, "descarga no disponible").into_response();
     };
-    let Ok(metadata) = file.metadata().await else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "descarga no disponible").into_response();
+    let Some(f) = m.file(&platform) else {
+        return (StatusCode::NOT_FOUND, "descarga no disponible para esa plataforma").into_response();
+    };
+    let file = match tokio::fs::File::open(mini_dir(&st).join(&f.name)).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::NOT_FOUND, "descarga no disponible").into_response(),
     };
     Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::CONTENT_LENGTH, metadata.len())
-        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""))
+        .header(header::CONTENT_LENGTH, f.size)
+        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", f.name))
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(tokio_util::io::ReaderStream::new(file)))
         .unwrap()
@@ -441,6 +571,8 @@ async fn main() {
     }
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
     let st = Arc::new(AppState { dir: releases_dir(), admin, publish_lock: tokio::sync::Mutex::new(()) });
+    // Mini vive en el volumen; si aún no hay, se siembra desde los ficheros de la imagen.
+    seed_mini(&st).await;
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.expect("puerto ocupado");
     println!("bzsite escuchando en http://0.0.0.0:{port}");
     axum::serve(listener, app(st)).await.expect("servidor detenido");

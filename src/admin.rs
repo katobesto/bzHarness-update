@@ -185,6 +185,7 @@ pub fn routes(max_upload: usize) -> Router<Arc<AppState>> {
             Router::new()
                 .route("/admin/releases", post(panel_publish))
                 .route("/admin/releases/{tag}/files", post(replace_files))
+                .route("/admin/mini", post(mini_upload))
                 .route("/api/admin/releases", post(api_publish))
                 .layer(DefaultBodyLimit::max(max_upload.saturating_add(256 * 1024))),
         )
@@ -208,6 +209,7 @@ async fn panel(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
         return html(r#"<section><h2>Iniciar sesión</h2><form action="/admin/login" method="post"><label>Contraseña<input type="password" name="password" required autofocus autocomplete="current-password"></label><button>Entrar</button></form></section>"#.into());
     };
     let releases = list_releases(&st).await;
+    let mini = crate::read_mini(&st).await;
     let stable = releases
         .iter()
         .find(|r| !r.prerelease)
@@ -225,6 +227,7 @@ async fn panel(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
             tag=esc(&r.tag), status=status, date=esc(&r.published_at), size=r.size, hash=esc(&r.sha256), name=esc(&r.name), notes=esc(&r.notes)));
     }
     let form = r#"<button type="button" id="logout">Cerrar sesión</button>
+    <h2>bzHarness · app de escritorio</h2>
     <section><h2>Publicar versión</h2><form id="publish" enctype="multipart/form-data">
     <div class="row"><label>Versión<input name="version" placeholder="0.3.0" required maxlength="70"></label><label>Commit (7 hex)<input name="commit" pattern="[0-9a-fA-F]{7}" required maxlength="7"></label></div>
     <label>Título<input name="name" required maxlength="200" placeholder="bzHarness 0.3.0 Windows x64"></label>
@@ -234,6 +237,18 @@ async fn panel(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
     <label>Linux (.AppImage, .deb, .tar.gz o binario)<input name="asset_linux" type="file"></label>
     <p><label><input type="checkbox" name="prerelease" value="true"> Prerelease (no se ofrece en auto-update)</label></p>
     <p id="preview"></p><progress id="progress" max="100" value="0" hidden></progress><button id="submit">Publicar versión</button></form><pre id="result" role="status"></pre></section>"#;
+    let mini_version = match &mini {
+        Some(m) if !m.version.trim().is_empty() => esc(&m.version),
+        _ => "—".to_string(),
+    };
+    let mini_section = format!(r#"<h2>bzHarness Mini · para terminal</h2>
+    <section><p><small>Ficheros alojados en la web (sin auto-update). Versión actual: {ver}.</small></p>
+    <form id="mini" enctype="multipart/form-data">
+    <label>Versión (opcional)<input name="version" placeholder="0.1.2" maxlength="70"></label>
+    <label>Windows (.zip)<input name="asset_windows" type="file" accept=".zip"></label>
+    <label>Linux (.tar.gz, .deb o binario)<input name="asset_linux" type="file"></label>
+    <label>Instalable de macOS (.dmg, Apple Silicon)<input name="asset_macos" type="file" accept=".dmg"></label>
+    <p><button type="submit">Publicar / cambiar Mini</button></p></form><pre id="mini-result" role="status"></pre></section>"#, ver=mini_version);
     let script = format!(
         r#"<script>
     const csrf = "{csrf}";
@@ -250,9 +265,10 @@ async fn panel(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
     document.querySelector('#logout').onclick=async()=>{{await fetch('/admin/logout',{{method:'POST',headers:{{'X-CSRF-Token':csrf}}}});location.reload();}};
     document.querySelectorAll('form.notes').forEach(f=>f.onsubmit=async e=>{{e.preventDefault();let r=await fetch('/admin/releases/'+encodeURIComponent(f.dataset.tag)+'/notes',{{method:'POST',headers:{{'X-CSRF-Token':csrf}},body:new URLSearchParams(new FormData(f))}});if(r.ok)location.reload();else alert(await r.text());}});
     document.querySelectorAll('form.files').forEach(f=>f.onsubmit=async e=>{{e.preventDefault();const fd=new FormData(f);const has=[...fd.entries()].some(([k,v])=>k!=='mac_arch'&&v instanceof File&&v.size>0);if(!has)return alert('Indica al menos un archivo');if(!confirm('¿Sustituir los archivos de esta release?'))return;let r=await fetch('/admin/releases/'+encodeURIComponent(f.dataset.tag)+'/files',{{method:'POST',headers:{{'X-CSRF-Token':csrf}},body:fd}});if(r.ok)location.reload();else alert(await r.text());}});
+    document.querySelector('#mini').onsubmit=async e=>{{e.preventDefault();const fd=new FormData(e.target);const has=[...fd.entries()].some(([k,v])=>k!=='version'&&v instanceof File&&v.size>0);if(!has)return alert('Indica al menos un archivo');if(!confirm('¿Publicar / cambiar los ficheros de Mini?'))return;let r=await fetch('/admin/mini',{{method:'POST',headers:{{'X-CSRF-Token':csrf}},body:fd}});if(r.ok)location.reload();else alert(await r.text());}};
     </script>"#
     );
-    html(format!("{form}<h2>Versiones publicadas</h2>{list}{script}"))
+    html(format!("{form}<h2>Versiones publicadas</h2>{list}{mini_section}{script}"))
 }
 
 #[derive(Deserialize)]
@@ -464,6 +480,17 @@ async fn check_ar(file: &FsPath) -> Result<()> {
     let mut m = [0u8; 8];
     f.read_exact(&mut m).await.map_err(|_| bad("El archivo no es un .deb"))?;
     if &m != b"!<arch>\n" { return Err(bad("El archivo no es un .deb")); }
+    Ok(())
+}
+
+/// zip: cabecera de archivo local «PK\x03\x04» (o el marcador de archivo vacío).
+async fn check_zip(file: &FsPath) -> Result<()> {
+    let mut f = tokio::fs::File::open(file).await.map_err(storage)?;
+    let mut m = [0u8; 4];
+    f.read_exact(&mut m).await.map_err(|_| bad("El archivo no es un .zip"))?;
+    if &m[..2] != b"PK" || !matches!(&m[..], [b'P', b'K', 0x03, 0x04] | [b'P', b'K', 0x05, 0x06]) {
+        return Err(bad("El archivo no es un .zip"));
+    }
     Ok(())
 }
 
@@ -860,4 +887,118 @@ async fn replace_files(
         .map_err(storage)?;
     println!("archivos reemplazados via=panel tag={}", r.tag);
     Ok(Json(manifest(&st, &r)).into_response())
+}
+
+/// Grupo «bzHarness Mini»: publica o sustituye los ficheros alojados en la web
+/// (Windows .zip, Linux, macOS .dmg). No hay auto-update; sólo descarga manual.
+/// A diferencia de la app de escritorio, no hay selector de arquitectura ni .app.
+async fn mini_upload(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    mut body: Multipart,
+) -> Result<Response> {
+    st.admin.panel_auth(&headers)?;
+    tokio::fs::create_dir_all(&st.dir).await.map_err(storage)?;
+    let temp = tempfile::Builder::new()
+        .prefix(".upload-")
+        .tempdir_in(&st.dir)
+        .map_err(storage)?;
+    let mut version = String::new();
+    let mut files: Vec<Upload> = Vec::new();
+    while let Some(mut f) = body.next_field().await.map_err(multipart_error)? {
+        let key = f.name().ok_or_else(|| bad("Campo sin nombre"))?.to_owned();
+        if matches!(key.as_str(), "asset_windows" | "asset_linux" | "asset_macos") {
+            if files.iter().any(|u| u.key == key) {
+                return Err(bad("Un solo archivo por campo"));
+            }
+            let name = f.file_name().ok_or_else(|| bad("Falta nombre de archivo"))?.to_owned();
+            if name.is_empty() {
+                while f.chunk().await.map_err(multipart_error)?.is_some() {}
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if !crate::safe_name(&name) || name == "mini.json" {
+                return Err(bad("Nombre de archivo inválido"));
+            }
+            let payload = temp.path().join(format!("payload-{key}"));
+            let mut out = tokio::fs::File::create(&payload).await.map_err(storage)?;
+            let mut sha = Sha256::new();
+            let mut size = 0usize;
+            while let Some(chunk) = f.chunk().await.map_err(multipart_error)? {
+                size = size.checked_add(chunk.len()).ok_or((StatusCode::PAYLOAD_TOO_LARGE, "Subida demasiado grande"))?;
+                if size > st.admin.max_upload {
+                    return Err((StatusCode::PAYLOAD_TOO_LARGE, "Subida demasiado grande"));
+                }
+                sha.update(&chunk);
+                out.write_all(&chunk).await.map_err(storage)?;
+            }
+            out.sync_all().await.map_err(storage)?;
+            drop(out);
+            match key.as_str() {
+                "asset_windows" => {
+                    if !lower.ends_with(".zip") { return Err(bad("El archivo de Windows debe ser .zip")); }
+                    check_zip(&payload).await?;
+                }
+                "asset_linux" => check_linux(&payload, &name).await?,
+                _ => {
+                    if !lower.ends_with(".dmg") { return Err(bad("El archivo de macOS debe ser .dmg")); }
+                    check_dmg(&payload).await?;
+                }
+            }
+            files.push(Upload { key, name, size: size as u64, sha256: format!("{:x}", sha.finalize()), path: payload });
+        } else if key == "version" {
+            let mut content = Vec::new();
+            while let Some(chunk) = f.chunk().await.map_err(multipart_error)? {
+                if content.len() + chunk.len() > MAX_TEXT { return Err(bad("Campo demasiado largo")); }
+                content.extend_from_slice(&chunk);
+            }
+            version = String::from_utf8(content).map_err(|_| bad("Texto no UTF-8"))?;
+        } else {
+            return Err(bad("Campo desconocido o duplicado"));
+        }
+    }
+    if files.is_empty() {
+        return Err(bad("No se ha indicado ningún archivo"));
+    }
+    if version.len() > 70 {
+        return Err(bad("Versión demasiado larga"));
+    }
+    let _lock = st.publish_lock.lock().await;
+    let dir = crate::mini_dir(&st);
+    tokio::fs::create_dir_all(&dir).await.map_err(storage)?;
+    // Conserva los slots que no se estén sustituyendo en esta subida.
+    let mut r = crate::read_mini(&st).await.unwrap_or_default();
+    for u in &files {
+        let old = match u.key.as_str() {
+            "asset_windows" => r.windows.as_ref().map(|f| f.name.clone()),
+            "asset_linux" => r.linux.as_ref().map(|f| f.name.clone()),
+            _ => r.macos.as_ref().map(|f| f.name.clone()),
+        };
+        tokio::fs::rename(&u.path, dir.join(&u.name)).await.map_err(storage)?;
+        if let Some(o) = old {
+            if o != u.name {
+                let _ = tokio::fs::remove_file(dir.join(&o)).await;
+            }
+        }
+        let fi = crate::FileInfo { name: u.name.clone(), size: u.size, sha256: u.sha256.clone() };
+        match u.key.as_str() {
+            "asset_windows" => r.windows = Some(fi),
+            "asset_linux" => r.linux = Some(fi),
+            _ => r.macos = Some(fi),
+        }
+    }
+    if !version.trim().is_empty() {
+        r.version = version.trim().to_string();
+    }
+    r.published_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let tmp = tempfile::NamedTempFile::new_in(&dir).map_err(storage)?;
+    let mut file = tokio::fs::File::create(tmp.path()).await.map_err(storage)?;
+    file.write_all(&serde_json::to_vec_pretty(&r).map_err(storage)?).await.map_err(storage)?;
+    file.sync_all().await.map_err(storage)?;
+    drop(file);
+    tokio::fs::rename(tmp.path(), dir.join("mini.json"))
+        .await
+        .map_err(storage)?;
+    println!("mini actualizado via=panel version={}", r.version);
+    Ok(Json(serde_json::json!({ "ok": true, "version": r.version })).into_response())
 }
