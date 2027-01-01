@@ -116,15 +116,26 @@ class Smoke(unittest.TestCase):
         self.assertNotIn(b'/* SITE_CSS */',page)
         self.assertNotIn(b'/update/download/',page)
         sums=dict(reversed(line.split()) for line in pathlib.Path('mini/SHA256SUMS').read_text().splitlines())
-        self.assertEqual(len(sums),2)
-        for platform in ('windows','linux'):
+        self.assertEqual(len(sums),4)
+        # La página enlaza las cuatro descargas visibles; «macos-arm64» existe
+        # además como nombre explícito del alias «macos», sin botón propio.
+        for platform in ('windows','linux','macos','macos-x64'):
             self.assertIn(f'/mini/download/{platform}'.encode(),page)
+        served={}
+        for platform in ('windows','linux','macos','macos-arm64','macos-x64'):
             status,headers,data=self.req('GET','/mini/download/'+platform)
             self.assertEqual(status,200)
             name=headers['content-disposition'].split('"')[1]
             self.assertEqual(SHA(data),sums[name])
             self.assertIn(sums[name].encode(),page)
-        self.assertEqual(self.req('GET','/mini/download/mac')[0],404)
+            served[platform]=name
+        # «macos» es el alias de Apple Silicon: sirve el mismo dmg que «macos-arm64».
+        self.assertEqual(served['macos'],'bzharness-mini-0.1.0-macos-arm64.dmg')
+        self.assertEqual(served['macos'],served['macos-arm64'])
+        self.assertNotEqual(served['macos-x64'],served['macos-arm64'])
+        # Nombres que no son una plataforma: ni el nombre del fichero ni sinónimos.
+        for bad in ('mac','darwin','osx','bzharness-mini-0.1.0-macos-arm64.dmg'):
+            self.assertEqual(self.req('GET','/mini/download/'+bad)[0],404)
         self.assertEqual(self.latest()['tag'],self.legacy)
         self.assertIn(b'/assets/mini-tui.png',page)
         self.assertEqual(self.req('GET','/assets/mini-tui.png')[0],200)

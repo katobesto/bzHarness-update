@@ -4,7 +4,7 @@
 //!
 //!   GET /                      → página de producto (descarga del último release)
 //!   GET /mini                  → página de bzHarness Mini (terminal)
-//!   GET /mini/download/<so>    → ejecutable de Mini (windows, linux)
+//!   GET /mini/download/<so>    → ejecutable de Mini (windows, linux, macos, macos-arm64, macos-x64)
 //!   GET /update/latest.json    → manifiesto del release más reciente (JSON, sin caché tras publicar)
 //!   GET /update/<tag>          → página de un release concreto
 //!   GET /update/download/<tag> → el .exe del release (streaming desde disco)
@@ -322,11 +322,27 @@ async fn mini_page() -> impl IntoResponse {
 
 /// Ejecutables de Mini. Van dentro de la imagen (carpeta `mini/` del repo), no en
 /// el volumen: así `/update/latest.json` nunca puede anunciarlos.
+///
+/// Clave = plataforma de la URL; valor = fichero servido. macOS trae dos
+/// arquitecturas porque un binario de pkg no se puede fusionar en universal
+/// (`lipo` le rompe el payload embebido y deja de arrancar): `macos` es el alias
+/// de Apple Silicon, el caso habitual, y `macos-x64` es para Mac con Intel.
+const MINI_FILES: &[(&str, &str)] = &[
+    ("windows", "bzharness-mini-0.1.0-windows-x64.zip"),
+    ("linux", "bzharness-mini-0.1.0-linux-x64.tar.gz"),
+    ("macos", "bzharness-mini-0.1.0-macos-arm64.dmg"),
+    ("macos-arm64", "bzharness-mini-0.1.0-macos-arm64.dmg"),
+    ("macos-x64", "bzharness-mini-0.1.0-macos-x64.dmg"),
+];
+
+fn mini_file(platform: &str) -> Option<&'static str> {
+    let wanted = platform.trim().to_ascii_lowercase();
+    MINI_FILES.iter().find(|(p, _)| *p == wanted).map(|(_, file)| *file)
+}
+
 async fn mini_download(Path(platform): Path<String>) -> Response {
-    let name = match platform.as_str() {
-        "windows" => "bzharness-mini-0.1.0-windows-x64.zip",
-        "linux" => "bzharness-mini-0.1.0-linux-x64.tar.gz",
-        _ => return (StatusCode::NOT_FOUND, "descarga no disponible para esa plataforma").into_response(),
+    let Some(name) = mini_file(&platform) else {
+        return (StatusCode::NOT_FOUND, "descarga no disponible para esa plataforma").into_response();
     };
     let Ok(file) = tokio::fs::File::open(web_dir().join("mini").join(name)).await else {
         return (StatusCode::NOT_FOUND, "descarga no disponible").into_response();
