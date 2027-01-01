@@ -117,7 +117,7 @@ class Smoke(unittest.TestCase):
         self.assertNotIn(b'/update/download/',page)
         self.assertIn(b'/assets/mini-tui.png',page)
         self.assertEqual(self.req('GET','/assets/mini-tui.png')[0],200)
-        self.assertIn(b'href="/mini"',self.req('GET','/')[2])
+        self.assertIn('¿Prefieres consola? <a href="/mini">'.encode(),self.req('GET','/')[2])
     def test_publish_api_and_restart(self):
         self.assertEqual(self.publish(prerelease='true')[0],201)
         self.assertEqual(self.latest()['tag'],self.legacy)
