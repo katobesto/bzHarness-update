@@ -5,7 +5,8 @@ Servidor Rust (Axum). La web pública y el auto-update utilizan el mismo volumen
 | Ruta | Función |
 |---|---|
 | `GET /` | Página del producto, descarga estable y listado de releases. |
-| `GET /mini` | Página informativa de bzHarness Mini (terminal); independiente del auto-update. |
+| `GET /mini` | Página de bzHarness Mini (terminal). |
+| `GET /mini/download/windows`, `/linux` | Ejecutables de Mini, servidos desde la carpeta `mini/` de la imagen; independientes del auto-update. |
 | `GET /update/latest.json` | Manifiesto de la última release estable; no se anuncia una prerelease. |
 | `GET /update/<tag>` | Página con notas, hash y descarga. |
 | `GET /update/download/<tag>` | Descarga en streaming desde disco. |
@@ -51,6 +52,10 @@ Preferible utilizar el script `scripts/publish-release.ps1` del repositorio prin
 ## macOS
 
 Cada release lleva primero el `.exe` de Windows. Después se **adjunta** la compilación de macOS a la misma release (mismo `version` y `commit`, sin `asset`): campos `asset_mac_dmg` (instalable `.dmg`, lo que descarga el usuario), `asset_mac_app` (`.app.tar.gz` con `bzHarness.app` en la raíz; lo usa el auto-update) y `mac_arch` (`arm64`, `x64` o `universal`, por defecto `universal`). Se valida el trailer `koly` del dmg y la cabecera gzip. Un slot ya ocupado con otro hash da 409. El manifiesto añade `mac: {arch, dmg, app}` (cada uno con `name`, `url`, `size`, `sha256`) solo si existe; `asset` sigue siendo Windows, sin cambios para clientes antiguos. Descargas: `/update/download/<tag>/mac-dmg` y `/mac-app`. La web muestra los dos botones de descarga.
+
+## bzHarness Mini
+
+Los ejecutables están en `mini/` y viajan en la imagen, fuera del volumen de releases. Para publicar otra versión: compila en el repo de Mini con `node scripts/build-win.js` y `node scripts/build-linux.js --target x64` (siempre sin token), sustituye los archivos y `SHA256SUMS`, actualiza los nombres en `src/main.rs` y los hashes en `src/mini.html`, y redespliega.
 
 ## Almacenamiento y recuperación
 

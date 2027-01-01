@@ -115,6 +115,17 @@ class Smoke(unittest.TestCase):
         self.assertIn('text/html',headers['content-type'])
         self.assertNotIn(b'/* SITE_CSS */',page)
         self.assertNotIn(b'/update/download/',page)
+        sums=dict(reversed(line.split()) for line in pathlib.Path('mini/SHA256SUMS').read_text().splitlines())
+        self.assertEqual(len(sums),2)
+        for platform in ('windows','linux'):
+            self.assertIn(f'/mini/download/{platform}'.encode(),page)
+            status,headers,data=self.req('GET','/mini/download/'+platform)
+            self.assertEqual(status,200)
+            name=headers['content-disposition'].split('"')[1]
+            self.assertEqual(SHA(data),sums[name])
+            self.assertIn(sums[name].encode(),page)
+        self.assertEqual(self.req('GET','/mini/download/mac')[0],404)
+        self.assertEqual(self.latest()['tag'],self.legacy)
         self.assertIn(b'/assets/mini-tui.png',page)
         self.assertEqual(self.req('GET','/assets/mini-tui.png')[0],200)
         self.assertIn('¿Prefieres consola? <a href="/mini">'.encode(),self.req('GET','/')[2])
