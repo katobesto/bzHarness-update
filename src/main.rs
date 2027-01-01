@@ -357,8 +357,8 @@ async fn mini_page() -> impl IntoResponse {
 /// (`lipo` le rompe el payload embebido y deja de arrancar): `macos` es el alias
 /// de Apple Silicon, el caso habitual, y `macos-x64` es para Mac con Intel.
 const MINI_FILES: &[(&str, &str)] = &[
-    ("windows", "bzharness-mini-0.1.0-windows-x64.zip"),
-    ("linux", "bzharness-mini-0.1.0-linux-x64.tar.gz"),
+    ("windows", "bzharness-mini-0.1.1-windows-x64.zip"),
+    ("linux", "bzharness-mini-0.1.1-linux-x64.tar.gz"),
     ("macos", "bzharness-mini-0.1.0-macos-arm64.dmg"),
     ("macos-arm64", "bzharness-mini-0.1.0-macos-arm64.dmg"),
     ("macos-x64", "bzharness-mini-0.1.0-macos-x64.dmg"),
