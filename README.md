@@ -19,7 +19,7 @@ Las rutas de lectura y el formato JSON no cambian. Las versiones anteriores sigu
 ## Activación en Coolify
 
 1. Mantén el volumen existente montado en `/releases` (`BZH_RELEASES_DIR`). Haz una copia de seguridad antes de migrar; no borres los releases anteriores.
-2. Despliega este Dockerfile (raíz del repositorio), puerto 8080. Mientras no hayas configurado credenciales de publicación directa, se conserva el mirror legacy con intervalo `BZH_SYNC_SECONDS` (por defecto 300, 0 para apagarlo). Así no se interrumpe el flujo anterior durante la transición.
+2. Despliega este Dockerfile (raíz del repositorio), puerto 8080.
 3. Genera un hash Argon2id y un token independientes. Por ejemplo, en una shell de confianza donde esté el ejecutable del servidor:
 
    ```bash
@@ -34,7 +34,6 @@ Las rutas de lectura y el formato JSON no cambian. Las versiones anteriores sigu
    - `BZH_PUBLISH_TOKEN`: token aleatorio (mínimo 32 caracteres). Solo lo necesita el script local.
    - `BZH_PUBLIC_BASE=https://bzharness.javierbenzo.com`: origen HTTPS público, sin barra final.
    - `BZH_MAX_UPLOAD_BYTES`: opcional, 268435456 por defecto (256 MiB); ajustar también los límites de subida del proxy de Coolify/Cloudflare si procede.
-   - `BZH_SYNC_SECONDS=0`: recomendado al activar el modo directo.
 
    Configurar **cualquiera** de las dos credenciales válidas desactiva el mirror automáticamente. El panel y la API se habilitan de forma independiente; si falta una credencial se deshabilita su acceso. Las sesiones son tokens aleatorios opacos en memoria, caducan a las 8 horas y se invalidan al reiniciar. No hace falta un secreto adicional de sesión. El panel requiere HTTPS (cookie Secure). No se registran secretos.
 
@@ -104,6 +103,6 @@ Las pruebas arrancan el servidor con volúmenes desechables, credenciales tempor
 
 ## Publicación desde GitHub Actions (flujo normal de bzHarness)
 
-bzHarness se publica con el workflow «Publicar versión» del repo principal (`herramientas/publicar.bat`). Crea una release en `katobesto/bzHarness-release` con el `.exe` de Windows, el `.dmg` y `.app.tar.gz` de macOS, el `.AppImage` de Linux y un `manifest.json` con tamaños y SHA-256. `sync.rs` la descarga al volumen (cada `BZH_SYNC_SECONDS`, 300 por defecto; déjalo activo) y desde ahí la web y `/update/latest.json` la sirven igual que antes: los clientes actuales no cambian. Las releases antiguas sin `manifest.json` siguen sincronizándose como hasta ahora (solo el `.exe`). El panel `/admin` queda para bzHarness Mini.
+bzHarness se publica con el workflow «Publicar versión» del repo principal (`herramientas/publicar.bat`). Crea una release en `katobesto/bzHarness-release` (público) con el `.exe` de Windows, el `.dmg` y `.app.tar.gz` de macOS, el `.AppImage` de Linux y un `manifest.json` con tamaños y SHA-256.
 
-La sincronización solo mantiene en el volumen la **última release estable** (y la prerelease más reciente si es posterior): baja esas y retira las demás carpetas de release (nunca `mini`). Si el volumen ya tiene una estable más nueva que la de GitHub, no baja la de GitHub.
+`gh.rs` hace de **proxy**: lee la última release estable (y la prerelease más reciente si es posterior) de la API de GitHub, con una caché de 2 minutos y sin token, y la convierte en el mismo manifiesto de siempre. `/update/latest.json` anuncia las URLs de descarga de GitHub, `/update/download/<tag>[/kind]` redirige (302) a ellas y la web enlaza a esas rutas. No se copia nada al volumen, no hay sincronización ni retraso, y los clientes actuales no cambian. Si GitHub falla se sigue sirviendo la última lectura buena. Las releases del volumen (subidas desde el panel) se siguen sirviendo; una de GitHub con el mismo tag manda sobre la del volumen. `BZH_GITHUB_PROXY=0` apaga el proxy. El panel `/admin` queda para bzHarness Mini.

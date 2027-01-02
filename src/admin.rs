@@ -697,6 +697,7 @@ async fn receive(st: Arc<AppState>, body: Multipart, via: &'static str) -> Resul
         mac: mac_new,
         linux: linux.as_ref().map(to_file),
         published_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        urls: None,
     };
     if dest.exists() {
         if let Some(existing) = find_tag(&st, &tag).await {

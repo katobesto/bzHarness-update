@@ -48,6 +48,9 @@ struct Release {
     /// Un solo fichero: en Linux no hay auto-update, solo descarga manual.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linux: Option<FileInfo>,
+    /// URLs de GitHub de una release remota (proxy). Las del volumen no las tienen.
+    #[serde(skip)]
+    urls: Option<Arc<gh::Urls>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -236,6 +239,10 @@ async fn list_releases(st: &AppState) -> Vec<Release> {
             }
         }
     }
+    // Las de GitHub (proxy) mandan sobre una del volumen con el mismo tag.
+    let remote = gh::remote_releases().await;
+    out.retain(|r| !remote.iter().any(|x| x.tag == r.tag));
+    out.extend(remote);
     // Más reciente primero (por fecha ISO, luego por nombre).
     out.sort_by(|a, b| {
         let a_date = chrono::DateTime::parse_from_rfc3339(&a.published_at).ok();
@@ -252,6 +259,7 @@ async fn latest(st: &AppState) -> Option<Release> {
 
 async fn find_tag(st: &AppState, tag: &str) -> Option<Release> {
     if !safe_name(tag) { return None; }
+    if let Some(r) = gh::remote_releases().await.into_iter().find(|r| r.tag == tag) { return Some(r); }
     let p = st.dir.join(tag);
     if !tokio::fs::symlink_metadata(&p).await.ok()?.is_dir() { return None; }
     let r = read_release(&p.join("release.json")).await?;
@@ -277,7 +285,7 @@ fn manifest(st: &AppState, r: &Release) -> serde_json::Value {
     let mac = r.mac.as_ref().map(|m| {
         let f = |kind: &str| m.file(kind).map(|f| serde_json::json!({
             "name": f.name, "size": f.size, "sha256": f.sha256,
-            "url": format!("{}/update/download/{}/{}", host(st), r.tag, kind),
+            "url": r.urls.as_ref().and_then(|u| if kind == "mac-dmg" { u.mac_dmg.clone() } else { u.mac_app.clone() }).unwrap_or_else(|| format!("{}/update/download/{}/{}", host(st), r.tag, kind)),
         }));
         serde_json::json!({"arch": m.arch, "dmg": f("mac-dmg"), "app": f("mac-app")})
     });
@@ -288,7 +296,7 @@ fn manifest(st: &AppState, r: &Release) -> serde_json::Value {
         "publishedAt": r.published_at,
         "asset": {
             "name": r.asset,
-            "url": format!("{}/update/download/{}", host(st), r.tag),
+            "url": r.urls.as_ref().map(|u| u.win.clone()).unwrap_or_else(|| format!("{}/update/download/{}", host(st), r.tag)),
             "size": r.size,
             "sha256": r.sha256,
         },
@@ -299,7 +307,7 @@ fn manifest(st: &AppState, r: &Release) -> serde_json::Value {
     if let Some(l) = r.linux.as_ref() {
         out["linux"] = serde_json::json!({
             "name": l.name, "size": l.size, "sha256": l.sha256,
-            "url": format!("{}/update/download/{}/linux", host(st), r.tag),
+            "url": r.urls.as_ref().and_then(|u| u.linux.clone()).unwrap_or_else(|| format!("{}/update/download/{}/linux", host(st), r.tag)),
         });
     }
     out
@@ -334,6 +342,14 @@ async fn download_kind(st: Arc<AppState>, tag: String, kind: String) -> Response
             None => return (StatusCode::NOT_FOUND, "descarga no disponible para esa plataforma").into_response(),
         },
     };
+    // Release remota (proxy de GitHub): se redirige a la descarga de GitHub.
+    if let Some(u) = r.urls.as_ref() {
+        let target = match kind.as_str() { "win" => Some(u.win.clone()), "linux" => u.linux.clone(), "mac-dmg" => u.mac_dmg.clone(), "mac-app" => u.mac_app.clone(), _ => None };
+        return match target {
+            Some(t) => Response::builder().status(StatusCode::FOUND).header(header::LOCATION, t).header(header::CACHE_CONTROL, "no-store").body(Body::empty()).unwrap(),
+            None => (StatusCode::NOT_FOUND, "descarga no disponible para esa plataforma").into_response(),
+        };
+    }
     let path = st.dir.join(&tag).join(&fname);
     let file = match tokio::fs::File::open(&path).await {
         Ok(b) => b,
@@ -349,7 +365,7 @@ async fn download_kind(st: Arc<AppState>, tag: String, kind: String) -> Response
         .unwrap()
 }
 
-mod sync;
+mod gh;
 mod admin;
 
 async fn release_page(AxumState(st): AxumState<Arc<AppState>>, Path(tag): Path<String>) -> impl IntoResponse {
@@ -560,16 +576,6 @@ async fn main() {
         return;
     }
     let admin = admin::Admin::from_env();
-    // La sincronización con bzHarness-release es el flujo normal de publicación (GitHub Actions) y convive con
-    // el panel de administración (Mini y subidas directas): solo se apaga con BZH_SYNC_SECONDS=0.
-    let sync_seconds = std::env::var("BZH_SYNC_SECONDS").ok()
-        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(300);
-    if sync_seconds > 0 {
-        println!("Sincronización con GitHub cada {sync_seconds}s");
-        tokio::spawn(sync::run_loop());
-    } else {
-        println!("Sin sincronización periódica con GitHub");
-    }
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
     let st = Arc::new(AppState { dir: releases_dir(), admin, publish_lock: tokio::sync::Mutex::new(()) });
     // Mini vive en el volumen; si aún no hay, se siembra desde los ficheros de la imagen.
