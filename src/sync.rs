@@ -41,12 +41,61 @@ async fn sync_once(client: &reqwest::Client, repo: &str, dir: &Path) -> Result<(
         .send().await.map_err(|e| format!("GET {url}: {e}"))?
         .error_for_status().map_err(|e| format!("GitHub respondió con error: {e}"))?
         .json().await.map_err(|e| format!("respuesta no JSON: {e}"))?;
-    for rel in &releases {
+    // Solo se mantiene la última release: la estable más reciente y, si hay una prerelease posterior, esa.
+    // Las demás no se bajan y se retiran del volumen (ver `prune`).
+    let date = |r: &Value| r["published_at"].as_str().and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok());
+    let usable = |r: &&Value| !r["draft"].as_bool().unwrap_or(false);
+    let newest = |pre: bool| releases.iter().filter(usable).filter(|r| r["prerelease"].as_bool().unwrap_or(false) == pre).max_by_key(|r| date(r));
+    let stable = newest(false);
+    let wanted: Vec<&Value> = stable.into_iter().chain(newest(true).filter(|p| stable.map_or(true, |s| date(p) > date(s)))).collect();
+    let mut ok = !wanted.is_empty();
+    // Si el volumen ya tiene una estable más nueva (p. ej. publicada desde el panel), la de GitHub no se baja.
+    let vol_stable = volume_releases(dir).await.into_iter().filter(|f| !f.1).filter_map(|f| f.2).max();
+    for rel in wanted {
+        if !rel["prerelease"].as_bool().unwrap_or(false) && vol_stable.is_some() && date(rel) <= vol_stable
+            && !dir.join(rel["tag_name"].as_str().unwrap_or("-")).is_dir() { continue; }
         if let Err(e) = sync_release(client, rel, dir).await {
             eprintln!("sync: release ignorado: {e}");
+            ok = false;
         }
     }
+    // Solo se limpia si todo lo que toca mantener quedó sincronizado.
+    if ok { prune(dir).await; }
     Ok(())
+}
+
+type VolRelease = (PathBuf, bool, Option<chrono::DateTime<chrono::FixedOffset>>);
+
+/// Releases del volumen (carpeta con `release.json`): ruta, si es prerelease y fecha de publicación.
+async fn volume_releases(dir: &Path) -> Vec<VolRelease> {
+    let mut found: Vec<VolRelease> = vec![];
+    let Ok(mut rd) = fs::read_dir(dir).await else { return found };
+    while let Ok(Some(e)) = rd.next_entry().await {
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if name == "mini" || !crate::safe_name(&name) || !path.is_dir() { continue; }
+        let Some(m) = read_json(&path.join("release.json")).await else { continue };
+        let at = m["published_at"].as_str().and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok());
+        found.push((path, m["prerelease"].as_bool().unwrap_or(false), at));
+    }
+    found
+}
+
+/// Deja en el volumen únicamente la última release estable y la prerelease posterior a ella (si existe).
+/// Solo toca carpetas con `release.json` y nombre de tag válido (nunca `mini` ni ficheros sueltos). Sin ninguna
+/// estable no borra nada.
+async fn prune(dir: &Path) {
+    let found = volume_releases(dir).await;
+    let Some(stable) = found.iter().filter(|f| !f.1).max_by_key(|f| f.2).map(|f| f.0.clone()) else { return };
+    let stable_at = found.iter().find(|f| f.0 == stable).and_then(|f| f.2);
+    let pre = found.iter().filter(|f| f.1 && f.2 > stable_at).max_by_key(|f| f.2).map(|f| f.0.clone());
+    for (path, _, _) in &found {
+        if *path == stable || Some(path) == pre.as_ref() { continue; }
+        match fs::remove_dir_all(path).await {
+            Ok(()) => println!("sync: retirada la release antigua {}", path.file_name().unwrap_or_default().to_string_lossy()),
+            Err(e) => eprintln!("sync: no se pudo retirar {}: {e}", path.display()),
+        }
+    }
 }
 
 /// Descarga `url` a `dest/name` (a `.part` y renombrando al final) salvo que ya esté con ese tamaño;
@@ -240,5 +289,36 @@ mod tests {
         sync_release(&reqwest::Client::new(), &rel, dir.path()).await.unwrap();
         let r: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("v0.2.5-abc1234/release.json")).unwrap()).unwrap();
         assert!(r.get("mac").is_none() && r["sha256"] == hex(&exe).as_str());
+    }
+
+    #[tokio::test]
+    async fn prune_deja_la_ultima_estable_y_la_prerelease_posterior() {
+        let dir = tempfile::tempdir().unwrap();
+        let mk = |tag: &str, at: &str, pre: bool| {
+            let d = dir.path().join(tag);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("release.json"), serde_json::json!({"tag": tag, "published_at": at, "prerelease": pre}).to_string()).unwrap();
+            std::fs::write(d.join("x.exe"), b"x").unwrap();
+        };
+        mk("v0.2.3-aaaaaaa", "2026-12-30T00:00:00Z", false);
+        mk("v0.2.6-bbbbbbb", "2027-01-01T00:00:00Z", false);
+        mk("v0.2.5-ccccccc", "2026-12-31T00:00:00Z", true); // prerelease anterior a la estable: fuera
+        mk("v0.2.7-ddddddd", "2027-01-02T00:00:00Z", true); // prerelease posterior: se queda
+        std::fs::create_dir_all(dir.path().join("mini")).unwrap();
+        std::fs::write(dir.path().join("mini/mini.json"), b"{}").unwrap();
+        prune(dir.path()).await;
+        let mut left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        assert_eq!(left, vec!["mini", "v0.2.6-bbbbbbb", "v0.2.7-ddddddd"]);
+    }
+
+    #[tokio::test]
+    async fn prune_sin_estable_no_borra_nada() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("v0.2.7-ddddddd");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("release.json"), br#"{"published_at":"2027-01-02T00:00:00Z","prerelease":true}"#).unwrap();
+        prune(dir.path()).await;
+        assert!(d.exists());
     }
 }

@@ -105,3 +105,5 @@ Las pruebas arrancan el servidor con volúmenes desechables, credenciales tempor
 ## Publicación desde GitHub Actions (flujo normal de bzHarness)
 
 bzHarness se publica con el workflow «Publicar versión» del repo principal (`herramientas/publicar.bat`). Crea una release en `katobesto/bzHarness-release` con el `.exe` de Windows, el `.dmg` y `.app.tar.gz` de macOS, el `.AppImage` de Linux y un `manifest.json` con tamaños y SHA-256. `sync.rs` la descarga al volumen (cada `BZH_SYNC_SECONDS`, 300 por defecto; déjalo activo) y desde ahí la web y `/update/latest.json` la sirven igual que antes: los clientes actuales no cambian. Las releases antiguas sin `manifest.json` siguen sincronizándose como hasta ahora (solo el `.exe`). El panel `/admin` queda para bzHarness Mini.
+
+La sincronización solo mantiene en el volumen la **última release estable** (y la prerelease más reciente si es posterior): baja esas y retira las demás carpetas de release (nunca `mini`). Si el volumen ya tiene una estable más nueva que la de GitHub, no baja la de GitHub.
