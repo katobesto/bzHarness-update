@@ -560,11 +560,12 @@ async fn main() {
         return;
     }
     let admin = admin::Admin::from_env();
-    // Activar publicación directa excluye la escritura del mirror legacy.
+    // La sincronización con bzHarness-release es el flujo normal de publicación (GitHub Actions) y convive con
+    // el panel de administración (Mini y subidas directas): solo se apaga con BZH_SYNC_SECONDS=0.
     let sync_seconds = std::env::var("BZH_SYNC_SECONDS").ok()
         .and_then(|v| v.parse::<u64>().ok()).unwrap_or(300);
-    if !admin.enabled() && sync_seconds > 0 {
-        println!("Modo legacy: sincronización con GitHub cada {sync_seconds}s");
+    if sync_seconds > 0 {
+        println!("Sincronización con GitHub cada {sync_seconds}s");
         tokio::spawn(sync::run_loop());
     } else {
         println!("Sin sincronización periódica con GitHub");
