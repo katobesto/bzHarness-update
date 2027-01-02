@@ -101,3 +101,7 @@ python3 tests/http_smoke.py target/debug/bzsite
 ```
 
 Las pruebas arrancan el servidor con volúmenes desechables, credenciales temporales y un fixture PE sintético que nunca se ejecuta. No contactan GitHub ni escriben en el volumen real. La verificación de una instalación Windows real y el despliegue en Coolify son comprobaciones separadas.
+
+## Publicación desde GitHub Actions (flujo normal de bzHarness)
+
+bzHarness se publica con el workflow «Publicar versión» del repo principal (`herramientas/publicar.bat`). Crea una release en `katobesto/bzHarness-release` con el `.exe` de Windows, el `.dmg` y `.app.tar.gz` de macOS, el `.AppImage` de Linux y un `manifest.json` con tamaños y SHA-256. `sync.rs` la descarga al volumen (cada `BZH_SYNC_SECONDS`, 300 por defecto; déjalo activo) y desde ahí la web y `/update/latest.json` la sirven igual que antes: los clientes actuales no cambian. Las releases antiguas sin `manifest.json` siguen sincronizándose como hasta ahora (solo el `.exe`). El panel `/admin` queda para bzHarness Mini.

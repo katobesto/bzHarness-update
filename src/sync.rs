@@ -49,6 +49,38 @@ async fn sync_once(client: &reqwest::Client, repo: &str, dir: &Path) -> Result<(
     Ok(())
 }
 
+/// Descarga `url` a `dest/name` (a `.part` y renombrando al final) salvo que ya esté con ese tamaño;
+/// verifica el SHA-256 si se conoce.
+async fn ensure_file(client: &reqwest::Client, url: &str, dest: &Path, name: &str, size: u64, sha256: Option<&str>) -> Result<(), String> {
+    if !crate::safe_name(name) { return Err(format!("nombre de asset inválido: {name}")); }
+    let target = dest.join(name);
+    if target.is_file() && target.metadata().map(|m| m.len()).unwrap_or(0) == size { return Ok(()); }
+    let mut resp = client.get(url).send().await.map_err(|e| format!("GET {url}: {e}"))?
+        .error_for_status().map_err(|e| format!("descarga {url}: {e}"))?;
+    let part = dest.join(format!(".{name}.part"));
+    let mut f = fs::File::create(&part).await.map_err(|e| format!("crear {}: {e}", part.display()))?;
+    use tokio::io::AsyncWriteExt;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("leyendo {url}: {e}"))? {
+        f.write_all(&chunk).await.map_err(|e| format!("escribiendo {}: {e}", part.display()))?;
+    }
+    f.flush().await.map_err(|e| format!("flush {}: {e}", part.display()))?;
+    drop(f);
+    if let Some(expected) = sha256 {
+        let got = sha256_file(&part).await.map_err(|e| format!("hash de {}: {e}", part.display()))?;
+        if got != expected { let _ = fs::remove_file(&part).await; return Err(format!("{name}: SHA-256 no coincide ({got} != {expected})")); }
+    }
+    fs::rename(&part, &target).await.map_err(|e| format!("renombrar a {}: {e}", target.display()))
+}
+
+fn asset_url<'a>(rel: &'a Value, name: &str) -> Option<&'a str> {
+    rel["assets"].as_array()?.iter().find(|a| a["name"].as_str() == Some(name))?["browser_download_url"].as_str()
+}
+
+/// Datos de un fichero del manifest.json de la release: (nombre, tamaño, sha256).
+fn manifest_file(v: &Value) -> Option<(String, u64, String)> {
+    Some((v["name"].as_str()?.to_string(), v["size"].as_u64()?, v["sha256"].as_str()?.to_lowercase()))
+}
+
 async fn sync_release(client: &reqwest::Client, rel: &Value, dir: &Path) -> Result<(), String> {
     let tag = rel["tag_name"].as_str().ok_or("sin tag_name")?;
     // Solo tags de la versión Rust: «vX.Y.Z-<commit>» (formato actual) y «rust-vX.Y.Z-<commit>»
@@ -59,43 +91,25 @@ async fn sync_release(client: &reqwest::Client, rel: &Value, dir: &Path) -> Resu
     if !crate::safe_name(tag) || !(tagged(tag) && (tag.starts_with('v') || tag.starts_with("rust-v"))) {
         return Err(format!("tag {tag} no es un release de la versión Rust (se esperaba v<versión>-<commit>)"));
     }
-    let asset = rel["assets"].as_array().ok_or("sin assets")?
-        .iter().find(|a| a["name"].as_str().map(|n| n.to_lowercase().ends_with(".exe")).unwrap_or(false))
+    // manifest.json (lo adjunta el workflow «Publicar versión»): tamaños y SHA-256 de cada binario y el
+    // macOS/Linux de la release. Sin él (releases antiguas) solo se sirve el .exe, verificado con las notas.
+    let manifest: Option<Value> = match asset_url(rel, "manifest.json") {
+        Some(u) => match client.get(u).send().await { Ok(r) => r.json::<Value>().await.ok(), Err(_) => None },
+        None => None,
+    };
+    let assets = rel["assets"].as_array().ok_or("sin assets")?;
+    let win_asset = assets.iter().find(|a| a["name"].as_str().map(|n| n.to_lowercase().ends_with(".exe")).unwrap_or(false))
         .ok_or(format!("{tag} sin asset .exe"))?;
-    let asset_name = asset["name"].as_str().ok_or("asset sin nombre")?;
-    if !crate::safe_name(asset_name) { return Err("nombre de asset inválido".into()); }
-    let url = asset["browser_download_url"].as_str().ok_or("asset sin URL")?;
-    let size = asset["size"].as_u64().unwrap_or(0);
-    let sha256 = notes_sha256(rel);
+    let asset_name = win_asset["name"].as_str().ok_or("asset sin nombre")?;
+    let win_url = win_asset["browser_download_url"].as_str().ok_or("asset sin URL")?;
+    let size = win_asset["size"].as_u64().unwrap_or(0);
+    let sha256 = manifest.as_ref().and_then(|m| manifest_file(&m["windows"])).filter(|(n, _, _)| n == asset_name).map(|(_, _, h)| h).or_else(|| notes_sha256(rel));
     let commit = tag.rsplit('-').next().filter(|s| s.len() == 7 && s.chars().all(|c| c.is_ascii_hexdigit())).map(str::to_string);
     let dest = dir.join(tag);
-    // Ya está completo y verificado: no se toca. El hash guardado en el
-    // manifiesto es el criterio (si GitHub no lo trae, "" == "": el fichero en
-    // disco se acepta si existe y tiene el tamaño del asset).
-    if dest.join(asset_name).is_file()
-        && dest.join(asset_name).metadata().map(|m| m.len()).unwrap_or(0) == size
-        && read_json(&dest.join("release.json")).await
-            .map(|e| e["sha256"].as_str().unwrap_or("") == sha256.as_deref().unwrap_or(""))
-            .unwrap_or(false) { return Ok(()); }
     fs::create_dir_all(&dest).await.map_err(|e| format!("crear {}: {e}", dest.display()))?;
-    if !dest.join(asset_name).is_file() || dest.join(asset_name).metadata().map(|m| m.len()).unwrap_or(0) != size {
-        let mut resp = client.get(url).send().await.map_err(|e| format!("GET {url}: {e}"))?
-            .error_for_status().map_err(|e| format!("descarga {url}: {e}"))?;
-        let part = dest.join(format!(".{asset_name}.part"));
-        let mut f = fs::File::create(&part).await.map_err(|e| format!("crear {}: {e}", part.display()))?;
-        use tokio::io::AsyncWriteExt;
-        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("leyendo {url}: {e}"))? {
-            f.write_all(&chunk).await.map_err(|e| format!("escribiendo {}: {e}", part.display()))?;
-        }
-        f.flush().await.map_err(|e| format!("flush {}: {e}", part.display()))?;
-        drop(f);
-        if let Some(expected) = &sha256 {
-            let got = sha256_file(&part).await.map_err(|e| format!("hash de {}: {e}", part.display()))?;
-            if &got != expected { let _ = fs::remove_file(&part).await; return Err(format!("{tag}: SHA-256 no coincide ({got} != {expected})")); }
-        }
-        fs::rename(&part, dest.join(asset_name)).await.map_err(|e| format!("renombrar a {}: {e}", dest.join(asset_name).display()))?;
-    }
-    let manifest = serde_json::json!({
+    ensure_file(client, win_url, &dest, asset_name, size, sha256.as_deref()).await?;
+
+    let mut out = serde_json::json!({
         "tag": tag,
         "name": rel["name"].as_str().unwrap_or(tag),
         "published_at": rel["published_at"].as_str().unwrap_or(""),
@@ -106,8 +120,33 @@ async fn sync_release(client: &reqwest::Client, rel: &Value, dir: &Path) -> Resu
         "notes": rel["body"].as_str().unwrap_or(""),
         "prerelease": rel["prerelease"].as_bool().unwrap_or(false),
     });
-    let text = serde_json::to_string_pretty(&manifest).map_err(|e| format!("serializar release.json: {e}"))?;
-    fs::write(dest.join("release.json"), text).await.map_err(|e| format!("escribir release.json de {tag}: {e}"))?;
+    if let Some(m) = &manifest {
+        // macOS: .dmg (descarga manual) y .app.tar.gz (auto-update). Un fallo aquí no tumba la release de Windows.
+        if let Some(arch) = m["mac"]["arch"].as_str().filter(|a| ["arm64", "x64", "universal"].contains(a)) {
+            let mut mac = serde_json::json!({"arch": arch});
+            for (key, json_key) in [("dmg", "dmg"), ("app", "app")] {
+                let Some((name, sz, sha)) = manifest_file(&m["mac"][json_key]) else { continue };
+                let Some(url) = asset_url(rel, &name) else { continue };
+                match ensure_file(client, url, &dest, &name, sz, Some(&sha)).await {
+                    Ok(()) => { mac[key] = serde_json::json!({"name": name, "size": sz, "sha256": sha}); }
+                    Err(e) => eprintln!("sync: {tag} macOS {key}: {e}"),
+                }
+            }
+            if mac.get("dmg").is_some() || mac.get("app").is_some() { out["mac"] = mac; }
+        }
+        if let Some((name, sz, sha)) = manifest_file(&m["linux"]) {
+            if let Some(url) = asset_url(rel, &name) {
+                match ensure_file(client, url, &dest, &name, sz, Some(&sha)).await {
+                    Ok(()) => { out["linux"] = serde_json::json!({"name": name, "size": sz, "sha256": sha}); }
+                    Err(e) => eprintln!("sync: {tag} linux: {e}"),
+                }
+            }
+        }
+    }
+    let text = serde_json::to_string_pretty(&out).map_err(|e| format!("serializar release.json: {e}"))?;
+    let path = dest.join("release.json");
+    if fs::read_to_string(&path).await.map(|old| old == text).unwrap_or(false) { return Ok(()); }
+    fs::write(&path, text).await.map_err(|e| format!("escribir release.json de {tag}: {e}"))?;
     println!("sync: {tag} listo ({asset_name}, {size} bytes)");
     Ok(())
 }
@@ -135,4 +174,71 @@ async fn sha256_file(path: &Path) -> std::io::Result<String> {
         h.update(&buf[..n]);
     }
     Ok(format!("{:x}", h.finalize()))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+
+    fn hex(b: &[u8]) -> String { format!("{:x}", Sha256::digest(b)) }
+
+    /// Servidor mínimo de ficheros para simular las descargas de la release de GitHub.
+    fn serve(files: Vec<(&'static str, Vec<u8>)>) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let path = req.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/').to_string();
+            match files.iter().find(|(n, _)| *n == path) {
+                Some((_, body)) => { let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()); let _ = s.write_all(body); }
+                None => { let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); }
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn sincroniza_windows_mac_y_linux_con_el_manifest() {
+        let (exe, dmg, app, lin) = (b"MZexe".to_vec(), b"dmg!".to_vec(), b"tgz".to_vec(), b"appimage".to_vec());
+        let manifest = serde_json::json!({
+            "version": "0.3.0",
+            "windows": {"name": "bzharness-0.3.0-windows-x64.exe", "size": exe.len(), "sha256": hex(&exe)},
+            "mac": {"arch": "universal",
+                "dmg": {"name": "bzHarness-0.3.0-macos-universal.dmg", "size": dmg.len(), "sha256": hex(&dmg)},
+                "app": {"name": "bzHarness-0.3.0-macos-universal.app.tar.gz", "size": app.len(), "sha256": hex(&app)}},
+            "linux": {"name": "bzHarness-0.3.0-linux-x64.AppImage", "size": lin.len(), "sha256": hex(&lin)},
+        }).to_string().into_bytes();
+        let base = serve(vec![("w.exe", exe.clone()), ("d.dmg", dmg.clone()), ("a.tgz", app.clone()), ("l.img", lin.clone()), ("manifest.json", manifest)]);
+        let a = |n: &str, f: &str, len: usize| serde_json::json!({"name": n, "browser_download_url": format!("{base}/{f}"), "size": len});
+        let rel = serde_json::json!({"tag_name": "v0.3.0-abc1234", "name": "bzHarness v0.3.0", "published_at": "2027-01-02T00:00:00Z", "body": "Notas", "prerelease": false,
+            "assets": [a("bzharness-0.3.0-windows-x64.exe", "w.exe", exe.len()), a("bzHarness-0.3.0-macos-universal.dmg", "d.dmg", dmg.len()),
+                       a("bzHarness-0.3.0-macos-universal.app.tar.gz", "a.tgz", app.len()), a("bzHarness-0.3.0-linux-x64.AppImage", "l.img", lin.len()), a("manifest.json", "manifest.json", 0)]});
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+        sync_release(&client, &rel, dir.path()).await.unwrap();
+        let r: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("v0.3.0-abc1234/release.json")).unwrap()).unwrap();
+        assert_eq!(r["sha256"], hex(&exe));
+        assert_eq!(r["mac"]["arch"], "universal");
+        assert_eq!(r["mac"]["app"]["name"], "bzHarness-0.3.0-macos-universal.app.tar.gz");
+        assert_eq!(r["linux"]["name"], "bzHarness-0.3.0-linux-x64.AppImage");
+        assert!(dir.path().join("v0.3.0-abc1234/bzHarness-0.3.0-macos-universal.dmg").is_file());
+        // idempotente
+        sync_release(&client, &rel, dir.path()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn una_release_antigua_sin_manifest_sigue_sirviendo_el_exe() {
+        let exe = b"MZold".to_vec();
+        let base = serve(vec![("w.exe", exe.clone())]);
+        let rel = serde_json::json!({"tag_name": "v0.2.5-abc1234", "name": "x", "published_at": "", "body": format!("SHA-256: {}", hex(&exe)), "prerelease": false,
+            "assets": [{"name": "bzharness.exe", "browser_download_url": format!("{base}/w.exe"), "size": exe.len()}]});
+        let dir = tempfile::tempdir().unwrap();
+        sync_release(&reqwest::Client::new(), &rel, dir.path()).await.unwrap();
+        let r: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("v0.2.5-abc1234/release.json")).unwrap()).unwrap();
+        assert!(r.get("mac").is_none() && r["sha256"] == hex(&exe).as_str());
+    }
 }
